@@ -8,10 +8,7 @@ import { loginWithPasskey } from "@/lib/passkey";
 import { applyTheme, onSystemThemeChange, type Theme } from "@/lib/theme";
 
 export type SessionStatus =
-  | "loading"
-  | "authenticated"
-  | "unauthenticated"
-  | "error";
+  "loading" | "authenticated" | "unauthenticated" | "error";
 
 type LoginResponse = { ok: true };
 type ThemeResponse = { theme: Theme };

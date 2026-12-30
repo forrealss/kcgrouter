@@ -1,9 +1,15 @@
 import { randomUUID } from "node:crypto";
 import { getAdapter } from "../providers/registry";
-import { ProviderError, readRetryMeta } from "../providers/retry";
+import {
+  classifyError,
+  errorStatus,
+  ProviderError,
+  readRetryMeta,
+} from "../providers/retry";
 import type {
   CanonicalRequest,
   CanonicalStreamChunk,
+  CanonicalUsage,
 } from "../providers/types";
 import {
   ANTHROPIC_SSE_HEADERS,
@@ -45,6 +51,8 @@ export interface RouterInput {
    * unrestricted — scope only applies to keys that have it configured.
    */
   apiKeyId?: string | null;
+  /** Aborts when the client disconnects. */
+  signal?: AbortSignal;
 }
 
 export interface RouterResult {
@@ -68,11 +76,70 @@ interface StreamHandoff {
   comboId: string | null;
   /** In-place retries fetchWithRetry performed before the stream opened. */
   retries: number;
+  /** `error` is set when the upstream failed after output had started. */
   onComplete: (
-    usage: { inputTokens: number; outputTokens: number },
+    usage: CanonicalUsage,
     latencyMs: number,
     collectedChunks: CanonicalStreamChunk[],
+    error?: unknown,
   ) => void;
+}
+
+function hasOutput(chunk: CanonicalStreamChunk): boolean {
+  return Boolean(
+    chunk.delta ||
+      chunk.reasoning ||
+      chunk.toolCallStart ||
+      chunk.toolCallDelta ||
+      chunk.finishReason,
+  );
+}
+
+/**
+ * Waits for the first chunk with real output, so an upstream error that comes
+ * before any of it rejects here and fails over like an HTTP error would. The
+ * returned stream replays what was read and continues with the source.
+ *
+ * Until then nobody reads the response, so a client that disconnects can only be
+ * noticed through `signal`. That cancels the source, and the stream ends with
+ * what was read so far.
+ */
+async function primeStream(
+  source: ReadableStream<CanonicalStreamChunk>,
+  signal: AbortSignal | undefined,
+): Promise<ReadableStream<CanonicalStreamChunk>> {
+  const reader = source.getReader();
+  // Cancelling settles a pending read() as done.
+  const onAbort = () => void reader.cancel(signal?.reason).catch(() => {});
+  signal?.addEventListener("abort", onAbort, { once: true });
+  if (signal?.aborted) onAbort();
+
+  const primed: CanonicalStreamChunk[] = [];
+  let done = false;
+  try {
+    while (!done && !primed.some(hasOutput)) {
+      const result = await reader.read();
+      done = result.done;
+      if (result.value) primed.push(result.value);
+    }
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+  }
+
+  return new ReadableStream<CanonicalStreamChunk>({
+    start(controller) {
+      for (const chunk of primed) controller.enqueue(chunk);
+      if (done) controller.close();
+    },
+    async pull(controller) {
+      const result = await reader.read();
+      if (result.done) controller.close();
+      else controller.enqueue(result.value);
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
 }
 
 /**
@@ -89,8 +156,13 @@ function buildStreamResult(
 ): RouterResult {
   const collectedChunks: CanonicalStreamChunk[] = [];
 
-  const onComplete = (usage: { inputTokens: number; outputTokens: number }) =>
-    handoff.onComplete(usage, Date.now() - handoff.startedAt, collectedChunks);
+  const onComplete = (usage: CanonicalUsage, error?: unknown) =>
+    handoff.onComplete(
+      usage,
+      Date.now() - handoff.startedAt,
+      collectedChunks,
+      error,
+    );
 
   if (sourceFormat === "anthropic") {
     // Anthropic clients need the stateful Messages event sequence
@@ -148,7 +220,7 @@ function resolveTokenSaverEnabled(override?: "on" | "off"): boolean {
 
 function estimateCost(
   member: { inputCostPer1M: number | null; outputCostPer1M: number | null },
-  usage: { inputTokens: number; outputTokens: number },
+  usage: CanonicalUsage,
 ): number {
   const inputRate = member.inputCostPer1M ?? 0;
   const outputRate = member.outputCostPer1M ?? 0;
@@ -167,33 +239,32 @@ function formatErrorResponse(
   sourceFormat: SourceFormat,
 ): unknown {
   const message = errorMessage(error);
+  const isRequestError = requestErrorStatus(error) !== null;
   if (sourceFormat === "openai") {
-    return { error: { message, type: "server_error", code: "upstream_error" } };
+    const type = isRequestError ? "invalid_request_error" : "server_error";
+    return { error: { message, type, code: "upstream_error" } };
   }
-  return { type: "error", error: { type: "api_error", message } };
+  const type = isRequestError ? "invalid_request_error" : "api_error";
+  return { type: "error", error: { type, message } };
 }
 
-function classifyError(err: unknown): "auth" | "rate_limit" | "server_error" {
-  const message = err instanceof Error ? err.message : String(err);
-  // Prefer the structured status code on ProviderError (set by adapters from
-  // the actual response) over free-text matching — an upstream body mentioning
-  // "401" or "rate limit" inside a 502 must not be misclassified, since the
-  // kind now drives the account cooldown duration.
-  if (err instanceof ProviderError) {
-    if (err.status === 401 || err.status === 403) return "auth";
-    if (err.status === 429) return "rate_limit";
-    return "server_error";
-  }
-  const statusMatch = message.match(/API error (\d{3})/);
-  const status = statusMatch?.[1] ? Number(statusMatch[1]) : null;
-  if (status !== null) {
-    if (status === 401 || status === 403) return "auth";
-    if (status === 429) return "rate_limit";
-    return "server_error";
-  }
-  if (message.includes("Unauthorized")) return "auth";
-  if (message.includes("rate limit")) return "rate_limit";
-  return "server_error";
+/**
+ * Whether trying another account of the same provider is pointless: the
+ * request itself is invalid. An unknown model (404, or Kiro's 400
+ * INVALID_MODEL_ID) may still exist on another account.
+ */
+function isInvalidRequest(err: unknown): boolean {
+  if (classifyError(err) !== "request") return false;
+  const status = errorStatus(err);
+  return (
+    (status === 400 || status === 413 || status === 422) &&
+    !errorMessage(err).includes("INVALID_MODEL_ID")
+  );
+}
+
+/** Upstream status to pass on when the request itself was rejected. */
+function requestErrorStatus(err: unknown): number | null {
+  return classifyError(err) === "request" ? errorStatus(err) : null;
 }
 
 /**
@@ -236,12 +307,25 @@ interface RecordSuccessInput {
   stream: boolean;
   latencyMs: number;
   retries: number;
-  usage: { inputTokens: number; outputTokens: number };
+  usage: CanonicalUsage;
   estimatedCost: number;
   requestBody: string;
   responseBody: unknown;
   /** Key whose token budget this request draws down, if any. */
   apiKeyId: string | null;
+}
+
+function drawDownQuota(
+  accountId: string,
+  apiKeyId: string | null,
+  usage: CanonicalUsage,
+): void {
+  const tokens = usage.inputTokens + usage.outputTokens;
+  QuotaTracker.recordUsage(accountId, tokens);
+  // Draw the same tokens down against the calling key's budget. Separate from
+  // the per-account quota: one key can span providers, and one provider serves
+  // many keys.
+  if (apiKeyId) ApiKeyScope.recordUsage(apiKeyId, tokens);
 }
 
 /**
@@ -290,13 +374,7 @@ function recordSuccess(input: RecordSuccessInput): void {
     retries,
     timestamp: Date.now(),
   });
-  QuotaTracker.recordUsage(account.id, usage.inputTokens + usage.outputTokens);
-  // Draw the same tokens down against the calling key's budget. Separate from
-  // the per-account quota: one key can span providers, and one provider serves
-  // many keys.
-  if (apiKeyId) {
-    ApiKeyScope.recordUsage(apiKeyId, usage.inputTokens + usage.outputTokens);
-  }
+  drawDownQuota(account.id, apiKeyId, usage);
   ProviderRegistry.recordAccountSuccess(account.id);
   RequestLog.record({
     requestId,
@@ -324,10 +402,14 @@ interface RecordAccountFailureInput {
   startedAt: number;
   /** The client's request body, persisted so a failure can be inspected. */
   rawBody: unknown;
+  /** Tokens already spent when a stream failed midway. */
+  usage?: CanonicalUsage;
+  estimatedCost?: number;
 }
 
 /**
- * Record a failed attempt against one account: mark the account's cooldown,
+ * Record a failed attempt against one account: mark the account's cooldown
+ * (unless the request itself was at fault, see recordAccountError),
  * persist the request payload for inspection, and log the error. Returns the
  * human-readable message for the caller to surface if the whole failover chain
  * is exhausted.
@@ -343,6 +425,8 @@ function recordAccountFailure(input: RecordAccountFailureInput): string {
     error,
     startedAt,
     rawBody,
+    usage,
+    estimatedCost,
   } = input;
 
   const message = errorMessage(error);
@@ -356,18 +440,19 @@ function recordAccountFailure(input: RecordAccountFailureInput): string {
 
   // Payloads live on the usage record, keyed by requestId. Only successes used
   // to write one, so a failed request had no inspectable body — exactly the
-  // case an operator most wants to look at. Record the attempt with zeroed
-  // usage so the payload is retained and the log detail can surface it.
+  // case an operator most wants to look at. Record the attempt, with zeroed
+  // usage unless a stream had already spent tokens, so the payload is retained
+  // and the log detail can surface it.
   UsageRecorder.record({
     requestId,
     providerAccountId: accountId,
     comboId,
     model: modelName,
-    inputTokens: 0,
-    outputTokens: 0,
+    inputTokens: usage?.inputTokens ?? 0,
+    outputTokens: usage?.outputTokens ?? 0,
     status: "error",
     latencyMs,
-    estimatedCost: 0,
+    estimatedCost: estimatedCost ?? 0,
     requestBody: JSON.stringify(rawBody),
     responseBody: JSON.stringify({ error: message }),
   });
@@ -397,6 +482,7 @@ interface RoutingErrorInput {
   sourceFormat: SourceFormat;
   stream: boolean;
   message: string;
+  headers?: Record<string, string>;
 }
 
 /**
@@ -414,6 +500,7 @@ function routingError(input: RoutingErrorInput): RouterResult {
     sourceFormat,
     stream,
     message,
+    headers = {},
   } = input;
 
   RequestLog.record({
@@ -431,7 +518,7 @@ function routingError(input: RoutingErrorInput): RouterResult {
   return {
     status,
     body: formatErrorResponse(error, sourceFormat),
-    headers: {},
+    headers,
   };
 }
 
@@ -454,6 +541,7 @@ interface AccountAttemptParams {
   } | null;
   /** Key to bill the resulting tokens to, or null when unauthenticated. */
   apiKeyId: string | null;
+  signal: AbortSignal | undefined;
 }
 
 /**
@@ -479,6 +567,7 @@ async function attemptAccount(
     comboId,
     cost,
     apiKeyId,
+    signal,
   } = params;
 
   const adapter = getAdapter(provider.transport);
@@ -498,10 +587,8 @@ async function attemptAccount(
     ? { retry: provider.retryConfig }
     : undefined;
 
-  const estimatedCost = (usage: {
-    inputTokens: number;
-    outputTokens: number;
-  }): number => (cost != null ? estimateCost(cost, usage) : 0);
+  const estimatedCost = (usage: CanonicalUsage): number =>
+    cost != null ? estimateCost(cost, usage) : 0;
 
   if (stream) {
     const streamResult = await adapter.sendStream(
@@ -513,8 +600,8 @@ async function attemptAccount(
     );
     const retries = readRetryMeta(streamResult)?.retries ?? 0;
 
-    return buildStreamResult(
-      streamResult,
+    const result = buildStreamResult(
+      await primeStream(streamResult, signal),
       {
         modelName,
         includeUsage,
@@ -524,7 +611,24 @@ async function attemptAccount(
         providerAccountId: account.id,
         comboId,
         retries,
-        onComplete: (usage, latencyMs, collectedChunks) => {
+        onComplete: (usage, latencyMs, collectedChunks, error) => {
+          if (error !== undefined) {
+            recordAccountFailure({
+              requestId,
+              accountId: account.id,
+              comboId,
+              modelName,
+              sourceFormat,
+              stream: true,
+              error,
+              startedAt,
+              rawBody,
+              usage,
+              estimatedCost: estimatedCost(usage),
+            });
+            drawDownQuota(account.id, apiKeyId, usage);
+            return;
+          }
           recordSuccess({
             requestId,
             account,
@@ -545,6 +649,10 @@ async function attemptAccount(
       },
       sourceFormat,
     );
+    if (!signal?.aborted) return result;
+    // The body would never be read, and only reading it records the usage.
+    const body = await new Response(result.body as ReadableStream).text();
+    return { ...result, body };
   }
 
   // Non-streaming
@@ -586,6 +694,18 @@ async function attemptAccount(
   };
 }
 
+/** Seconds until the first enabled account leaves its cooldown. */
+function retryAfterHeader(
+  accounts: ProviderRegistry.ProviderAccount[],
+): Record<string, string> | undefined {
+  const waits = accounts
+    .filter((a) => a.enabled && ProviderRegistry.isAccountCoolingDown(a))
+    .map((a) => Date.parse(a.cooldownUntil ?? "") - Date.now());
+  if (waits.length === 0) return undefined;
+  const seconds = Math.max(1, Math.ceil(Math.min(...waits) / 1000));
+  return { "Retry-After": String(seconds) };
+}
+
 async function handlePrefixRoute(
   requestId: string,
   canonical: CanonicalRequest,
@@ -598,6 +718,7 @@ async function handlePrefixRoute(
   rawBody: unknown,
   apiKeyId: string | null,
   restrictions: ApiKeyScope.ApiKeyRestrictions,
+  signal: AbortSignal | undefined,
 ): Promise<RouterResult> {
   // Find provider by prefix
   const provider = ProviderRegistry.getProviderByPrefix(providerPrefix);
@@ -665,6 +786,8 @@ async function handlePrefixRoute(
       sourceFormat,
       stream,
       message,
+      headers:
+        noAccounts || allDisabled ? undefined : retryAfterHeader(accounts),
     });
   }
 
@@ -686,6 +809,7 @@ async function handlePrefixRoute(
         comboId: null,
         cost: null,
         apiKeyId,
+        signal,
       });
     } catch (err) {
       lastError = err;
@@ -700,6 +824,7 @@ async function handlePrefixRoute(
         startedAt,
         rawBody,
       });
+      if (isInvalidRequest(err) || signal?.aborted) break;
     }
   }
 
@@ -709,7 +834,7 @@ async function handlePrefixRoute(
   );
   return routingError({
     requestId,
-    status: 502,
+    status: requestErrorStatus(lastError) ?? 502,
     error: lastError ?? new Error(message),
     comboId: null,
     modelName,
@@ -730,6 +855,7 @@ async function handleComboRoute(
   rawBody: unknown,
   apiKeyId: string | null,
   restrictions: ApiKeyScope.ApiKeyRestrictions,
+  signal: AbortSignal | undefined,
 ): Promise<RouterResult> {
   const combo = ComboEngine.getCombo(comboName);
   if (!combo) {
@@ -772,14 +898,32 @@ async function handleComboRoute(
    * a 403 rather than a misleading "members exhausted" 503.
    */
   let lastDenial: ApiKeyScope.Denial | null = null;
+  /** Last rejection of the request itself, as opposed to an upstream fault. */
+  let requestError: { status: number; error: unknown } | null = null;
+  let otherFailure = false;
 
   while (true) {
-    const member =
-      excludedMemberIds.length === 0
-        ? ComboEngine.resolveTarget(combo.id)
-        : ComboEngine.nextFallback(combo.id, excludedMemberIds);
+    let member: ReturnType<typeof ComboEngine.resolveTarget> = null;
+    if (excludedMemberIds.length === 0) {
+      member = ComboEngine.resolveTarget(combo.id);
+    } else if (!signal?.aborted) {
+      member = ComboEngine.nextFallback(combo.id, excludedMemberIds);
+    }
 
     if (!member) {
+      if (requestError && !otherFailure) {
+        return routingError({
+          requestId,
+          status: requestError.status,
+          error: requestError.error,
+          comboId: combo.id,
+          modelName: comboName,
+          sourceFormat,
+          stream,
+          message: errorMessage(requestError.error),
+        });
+      }
+
       // Every remaining member was ruled out by the key's scope rather than by
       // an upstream failure, so this is a permissions answer, not capacity.
       if (lastDenial) {
@@ -851,9 +995,13 @@ async function handleComboRoute(
         comboId: combo.id,
         cost: member,
         apiKeyId,
+        signal,
       });
     } catch (err) {
       excludedMemberIds.push(member.id);
+      const status = requestErrorStatus(err);
+      if (status !== null) requestError = { status, error: err };
+      else otherFailure = true;
       recordAccountFailure({
         requestId,
         accountId: account.id,
@@ -992,6 +1140,7 @@ export async function handleChatRequest(
       input.rawBody,
       apiKeyId,
       restrictions,
+      input.signal,
     );
   }
 
@@ -1006,5 +1155,6 @@ export async function handleChatRequest(
     input.rawBody,
     apiKeyId,
     restrictions,
+    input.signal,
   );
 }

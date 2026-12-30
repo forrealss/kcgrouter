@@ -1,80 +1,35 @@
 import type { ModelInfo } from "../types";
 
+function model(
+  id: string,
+  name: string,
+  maxOutputTokens = 65_536,
+  contextLength = 200_000,
+): ModelInfo {
+  return { id, name, contextLength, maxOutputTokens };
+}
+
 // Static defaults mirroring 9router's qoder provider registry. The live
 // catalog (COSY-signed /algo/api/v2/model/list) is authoritative at request
-// time; these only seed the UI + "default models" endpoint.
+// time; these seed the UI + "default models" endpoint and the fallback
+// model_config blocks.
 export const qoderModels: ModelInfo[] = [
-  {
-    id: "ultimate",
-    name: "Ultimate",
-    contextLength: 131_072,
-    maxOutputTokens: 32_768,
-  },
-  { id: "auto", name: "Auto", contextLength: 131_072, maxOutputTokens: 32_768 },
-  {
-    id: "performance",
-    name: "Performance",
-    contextLength: 131_072,
-    maxOutputTokens: 32_768,
-  },
-  {
-    id: "efficient",
-    name: "Efficient",
-    contextLength: 131_072,
-    maxOutputTokens: 32_768,
-  },
-  {
-    id: "qmodel_preview",
-    name: "Qwen3.8-Max-Preview",
-    contextLength: 131_072,
-    maxOutputTokens: 32_768,
-  },
-  {
-    id: "qmodel_latest",
-    name: "Qwen3.7-Max",
-    contextLength: 131_072,
-    maxOutputTokens: 32_768,
-  },
-  {
-    id: "qmodel",
-    name: "Qwen3.7-Plus",
-    contextLength: 131_072,
-    maxOutputTokens: 32_768,
-  },
-  {
-    id: "kmodel_latest",
-    name: "Kimi-K3",
-    contextLength: 131_072,
-    maxOutputTokens: 32_768,
-  },
-  {
-    id: "kmodel",
-    name: "Kimi-K2.7-Code",
-    contextLength: 131_072,
-    maxOutputTokens: 32_768,
-  },
-  {
-    id: "gm51model",
-    name: "GLM-5.2",
-    contextLength: 131_072,
-    maxOutputTokens: 32_768,
-  },
-  {
-    id: "dmodel",
-    name: "DeepSeek-V4-Pro",
-    contextLength: 131_072,
-    maxOutputTokens: 32_768,
-  },
-  {
-    id: "dfmodel",
-    name: "DeepSeek-V4-Flash",
-    contextLength: 131_072,
-    maxOutputTokens: 32_768,
-  },
-  {
-    id: "mmodel",
-    name: "MiniMax-M3",
-    contextLength: 131_072,
-    maxOutputTokens: 32_768,
-  },
+  model("ultimate", "Ultimate"),
+  model("auto", "Auto", 32_768),
+  model("performance", "Performance"),
+  model("efficient", "Efficient", 32_768),
+  model("lite", "Lite", 32_768),
+  model("qmodel_38max", "Qwen3.8-Max"),
+  model("qmodel_latest", "Qwen3.7-Max"),
+  model("qmodel", "Qwen3.7-Plus"),
+  model("qfmodel", "Qwen3.8-Flash"),
+  model("kmodel_latest", "Kimi-K3"),
+  model("kmodel", "Kimi-K2.7-Code"),
+  model("gmodel", "GLM-5.3"),
+  model("gfmodel", "GLM-5.3-Flash"),
+  model("dmodel", "DeepSeek-V4-Pro"),
+  model("dfmodel", "DeepSeek-V4-Flash"),
+  model("mmodel", "MiniMax-M3"),
+  model("smodel", "Sonus", 65_536, 180_000),
+  model("cmodel", "Cantus", 65_536, 180_000),
 ];

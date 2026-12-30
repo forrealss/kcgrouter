@@ -12,47 +12,36 @@
  *     requestId: "agent/<conversation>/<ts>/<trajectory>/<step>",
  *     request: { contents, systemInstruction, generationConfig, tools, ... }
  *   }
- *
- * Mirrors 9router's AntigravityExecutor.transformRequest: thinking fields are
- * stripped (Google rejects them), function names are sanitized to Gemini's
- * charset, and tool schemas get a default object shape when missing.
  */
-import { createHash, randomUUID } from "node:crypto";
-import { extractSystemText, parseToolArguments } from "../helpers";
+import { createHash } from "node:crypto";
+import {
+  buildGeminiRequest,
+  buildGenerationConfig,
+  functionCallingConfig,
+  type GeminiContext,
+  isGemini4,
+} from "../gemini/shared";
+import { conversationId } from "../helpers";
 import type { CanonicalRequest } from "../types";
-import {
-  cleanJSONSchemaForAntigravity,
-  defaultParameterSchema,
-} from "./schema";
-import {
-  DEFAULT_THINKING_AG_SIGNATURE,
-  getThoughtSignature,
-} from "./thought-signature";
+import { antigravityModels } from "./models";
 
-/** Gemini rejects unknown thinking/reasoning fields at the body root. */
-const BLACKLISTED_FIELDS = [
-  "output_config",
-  "thinking",
-  "reasoning_effort",
-  "reasoning",
-  "enable_thinking",
-  "thinking_budget",
-  "thinkingConfig",
-];
+/** For models that are not in the catalog. */
+export const DEFAULT_MAX_OUTPUT_TOKENS = 64_000;
 
-function stripBlacklisted(obj: Record<string, unknown>): void {
-  for (const key of BLACKLISTED_FIELDS) delete obj[key];
-}
+/**
+ * Thinking counts against maxOutputTokens, so a small client limit would leave
+ * no room for the answer. Smallest limit sent per tier (9router's values).
+ */
+const THINKING_OUTPUT_FLOOR: Record<string, number> = {
+  low: 8_192,
+  medium: 16_384,
+  high: 65_535,
+  xhigh: 65_535,
+};
 
-/** Gemini requires [a-zA-Z_][a-zA-Z0-9_.:\-]{0,63} for tool names. */
-export function sanitizeFunctionName(name: string): string {
-  if (!name) return "_unknown";
-  let s = name.replace(/[^a-zA-Z0-9_.:-]/g, "_");
-  if (!/^[a-zA-Z_]/.test(s)) s = `_${s}`;
-  return s.substring(0, 64) || "_unknown";
-}
-
-export const MAX_OUTPUT_TOKENS = 64_000;
+/** These answer 400 to a forced tool choice and to custom sampling values. */
+const CLAUDE_5_5 =
+  /(?:^|[/.])claude-(?:(?:opus|sonnet)-5[-.][56]|fable-5[-.][12]|mythos-5[-.]1)(?!\d)/i;
 
 /**
  * Deterministic UUIDv5-style id seeded from a string, so retries of the same
@@ -72,196 +61,98 @@ function uuidFromSeed(seed: string): string {
 
 /**
  * IDE-style request id: agent/<conversation>/<ts>/<trajectory>/<step>.
- * Conversation and trajectory are derived from the model + a stable session
- * key so a failing retry sequence looks like one agent session upstream.
+ * Conversation and trajectory are derived from the model + a stable
+ * conversation key so its turns look like one agent session upstream.
  */
 export function buildRequestId(
-  sessionKey: string,
+  conversationKey: string,
   model: string,
   contentCount: number,
 ): string {
-  const conversationId = uuidFromSeed(`antigravity:conversation:${sessionKey}`);
-  const trajectoryId = uuidFromSeed(
-    `antigravity:trajectory:${sessionKey}:${model}`,
+  const conversation = uuidFromSeed(
+    `antigravity:conversation:${conversationKey}`,
+  );
+  const trajectory = uuidFromSeed(
+    `antigravity:trajectory:${conversationKey}:${model}`,
   );
   const step = Math.max(1, contentCount * 2 - 1);
-  return `agent/${conversationId}/${Date.now()}/${trajectoryId}/${step}`;
+  return `agent/${conversation}/${Date.now()}/${trajectory}/${step}`;
 }
 
-/** Fallback projectId — matches 9router's adjective-noun-hash scheme. */
-export function generateProjectId(): string {
-  const adjectives = ["useful", "bright", "swift", "calm", "bold"];
-  const nouns = ["fuze", "wave", "spark", "flow", "core"];
-  const pick = (arr: string[], fallback: string): string =>
-    arr[Math.floor(Math.random() * arr.length)] ?? fallback;
-  return `${pick(adjectives, "bright")}-${pick(nouns, "fuze")}-${randomUUID().slice(0, 5)}`;
+/** Cloud Code keys its prompt cache on this: a negative int64 as text. */
+function buildSessionId(conversationKey: string): string {
+  const n = createHash("sha256")
+    .update(conversationKey)
+    .digest()
+    .readBigUInt64BE(0);
+  return `-${n & 0x7fffffffffffffffn}`;
 }
 
-interface GeminiContent {
-  role: string;
-  parts: Record<string, unknown>[];
-}
-
-/**
- * Translate canonical messages into Gemini contents (role user/model).
- *
- * The OpenAI/Anthropic compatibility layers do not expose Gemini's thought
- * signature. Keep the upstream value when we have it, otherwise replay the
- * same first-call fallback used by 9router. Gemini accepts the signature as a
- * sibling of `functionCall`, not nested inside it.
- */
-function buildContents(
-  req: CanonicalRequest,
-  sessionKey: string,
-): GeminiContent[] {
-  const contents: GeminiContent[] = [];
-  const toolNamesById = new Map<string, string>();
-
-  for (const message of req.messages) {
-    for (const part of message.content) {
-      if (part.type === "tool_call") {
-        toolNamesById.set(part.id, sanitizeFunctionName(part.name));
-      }
-    }
-  }
-
-  for (const m of req.messages) {
-    const parts: Record<string, unknown>[] = [];
-    let firstFunctionCallSeen = false;
-
-    for (const part of m.content) {
-      if (part.type === "text") {
-        parts.push({ text: part.text });
-      } else if (part.type === "tool_call") {
-        const callSignature =
-          part.thoughtSignature ||
-          getThoughtSignature(part.id, sessionKey) ||
-          (!firstFunctionCallSeen ? DEFAULT_THINKING_AG_SIGNATURE : undefined);
-        const functionCall: Record<string, unknown> = {
-          id: part.id,
-          name: sanitizeFunctionName(part.name),
-          args: parseToolArguments(part.arguments) ?? {},
-        };
-        const functionPart: Record<string, unknown> = { functionCall };
-        if (callSignature) functionPart.thoughtSignature = callSignature;
-        parts.push(functionPart);
-        firstFunctionCallSeen = true;
-      } else if (part.type === "tool_result") {
-        // Gemini requires the response id/name to match the original call.
-        parts.push({
-          functionResponse: {
-            id: part.toolCallId,
-            name: toolNamesById.get(part.toolCallId) || "tool",
-            response: { result: part.content },
-          },
-        });
-      }
-      // Image parts: Antigravity accepts inlineData only; canonical images are
-      // data or remote URLs. Remote URLs are dropped (matches gemini adapter).
-    }
-
-    if (parts.length === 0) continue;
-
-    const role = m.role === "assistant" ? "model" : "user";
-    const last = contents[contents.length - 1];
-    // Merge consecutive same-role turns — Google rejects adjacent equal roles.
-    if (last && last.role === role) {
-      last.parts.push(...parts);
-    } else {
-      contents.push({ role, parts });
-    }
-  }
-
-  return contents;
-}
-
-interface ToolDeclaration {
-  name: string;
-  description?: string;
-  parameters?: unknown;
-}
-
-function buildTools(
-  req: CanonicalRequest,
-): { functionDeclarations: ToolDeclaration[] }[] {
-  if (!req.tools || req.tools.length === 0) return [];
-
-  const seen = new Set<string>();
-  const declarations: ToolDeclaration[] = [];
-
-  for (const tool of req.tools) {
-    const name = sanitizeFunctionName(tool.name);
-    if (seen.has(name)) continue;
-    seen.add(name);
-    declarations.push({
-      name,
-      description: tool.description,
-      // Google rejects empty/missing parameters — give it a no-op schema.
-      parameters:
-        tool.parameters && typeof tool.parameters === "object"
-          ? cleanJSONSchemaForAntigravity(tool.parameters)
-          : defaultParameterSchema(),
-    });
-  }
-
-  return declarations.length > 0
-    ? [{ functionDeclarations: declarations }]
-    : [];
-}
-
-export interface AntigravityPayloadOptions {
-  projectId?: string;
-  /** Stable per-account key (account id or email) for request-id seeding. */
-  sessionKey: string;
-}
-
+/** `model` is the requested id, `ctx.model` the id it is sent as. */
 export function buildAntigravityPayload(
   req: CanonicalRequest,
   model: string,
-  opts: AntigravityPayloadOptions,
+  ctx: GeminiContext,
+  projectId: string,
 ): Record<string, unknown> {
-  const projectId = opts.projectId || generateProjectId();
-  const sessionKey = opts.sessionKey;
-  const contents = buildContents(req, sessionKey);
+  const { contents, ...rest } = buildGeminiRequest(req, ctx);
+  const conversationKey = conversationId(req, ctx.accountId);
+  const isClaude55 = CLAUDE_5_5.test(ctx.model);
 
-  const generationConfig: Record<string, unknown> = {};
-  if (req.maxTokens != null) {
-    generationConfig.maxOutputTokens = Math.min(
-      req.maxTokens,
-      MAX_OUTPUT_TOKENS,
-    );
+  const cap =
+    antigravityModels.find((m) => m.id === model)?.maxOutputTokens ??
+    DEFAULT_MAX_OUTPUT_TOKENS;
+  const generationConfig = buildGenerationConfig(req, {
+    maxOutputTokens: cap,
+    sampling: !isGemini4(ctx.model) && !isClaude55,
+  });
+
+  // Several tiers share one upstream model, so the tier has to be sent too.
+  const tier =
+    ctx.model !== "gemini-pro-agent" &&
+    /^gemini-.*-(low|medium|high|xhigh)$/.exec(model)?.[1];
+  if (tier) {
+    generationConfig.thinkingConfig = {
+      thinkingLevel: tier,
+      includeThoughts: true,
+    };
+    const limit = generationConfig.maxOutputTokens;
+    if (typeof limit === "number") {
+      const floor = Math.min(THINKING_OUTPUT_FLOOR[tier] ?? 0, cap);
+      generationConfig.maxOutputTokens = Math.max(limit, floor);
+    }
   }
-  if (req.temperature != null) generationConfig.temperature = req.temperature;
-
-  const tools = buildTools(req);
 
   const request: Record<string, unknown> = {
     contents,
-    sessionId: randomUUID() + Date.now().toString(),
+    sessionId: buildSessionId(conversationKey),
+    ...rest,
   };
   if (Object.keys(generationConfig).length > 0) {
     request.generationConfig = generationConfig;
   }
 
-  const system = extractSystemText(req);
-  if (system) {
-    request.systemInstruction = {
-      parts: system.split("\n").map((text) => ({ text })),
-    };
-  }
-  if (tools.length > 0) {
-    request.tools = tools;
+  if (request.tools) {
+    const requested = functionCallingConfig(req, ctx);
+    // The Claude models here think, and then refuse a forced tool choice.
+    const honored =
+      ctx.model.startsWith("claude-") && requested?.mode !== "NONE"
+        ? null
+        : requested;
     // VALIDATED mode asks the backend to validate tool calls server-side.
-    request.toolConfig = { functionCallingConfig: { mode: "VALIDATED" } };
+    if (honored || !isClaude55) {
+      request.toolConfig = {
+        functionCallingConfig: honored ?? { mode: "VALIDATED" },
+      };
+    }
   }
-  stripBlacklisted(request);
 
   return {
     project: projectId,
-    model,
+    model: ctx.model,
     userAgent: "antigravity",
     requestType: "agent",
-    requestId: buildRequestId(opts.sessionKey, model, contents.length),
+    requestId: buildRequestId(conversationKey, ctx.model, contents.length),
     request,
   };
 }

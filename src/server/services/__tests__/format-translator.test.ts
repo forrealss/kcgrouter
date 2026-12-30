@@ -3,6 +3,8 @@ import { get, run } from "../../../db/client";
 import { runMigrations } from "../../../db/migrations";
 import type { CanonicalResponse } from "../../providers/types";
 import { fromCanonical, toCanonical } from "../format-translator.service";
+import { injectSystemPrompt } from "../system-inject";
+import { compress } from "../token-saver.service";
 
 describe("FormatTranslator — OpenAI", () => {
   beforeAll(() => {
@@ -197,5 +199,289 @@ describe("FormatTranslator — Anthropic images", () => {
       { type: "image", image: "data:image/png;base64,AAAA" },
       { type: "image", image: "https://example.com/x.png" },
     ]);
+  });
+});
+
+describe("FormatTranslator — block arrays", () => {
+  test("an Anthropic system array keeps one text part per block", () => {
+    const canonical = toCanonical(
+      {
+        system: [
+          {
+            type: "text",
+            text: "You are Claude Code",
+            cache_control: { type: "ephemeral" },
+          },
+          { type: "text", text: "" },
+          { type: "text", text: "Be brief" },
+        ],
+        messages: [{ role: "user", content: "hi" }],
+      },
+      "anthropic",
+    );
+    expect(canonical.messages[0]).toEqual({
+      role: "system",
+      content: [
+        { type: "text", text: "You are Claude Code" },
+        { type: "text", text: "Be brief" },
+      ],
+    });
+    injectSystemPrompt(canonical.messages, "EXTRA");
+    expect(canonical.messages[0]?.content[1]).toEqual({
+      type: "text",
+      text: "Be brief\n\nEXTRA",
+    });
+  });
+
+  test("an empty system array adds no system message", () => {
+    const canonical = toCanonical(
+      { system: [], messages: [{ role: "user", content: "hi" }] },
+      "anthropic",
+    );
+    expect(canonical.messages.map((m) => m.role)).toEqual(["user"]);
+  });
+
+  test("Anthropic tool_result arrays become text plus image parts", () => {
+    const canonical = toCanonical(
+      {
+        messages: [
+          {
+            role: "user",
+            content: [
+              {
+                type: "tool_result",
+                tool_use_id: "a",
+                is_error: true,
+                content: [
+                  { type: "text", text: "A" },
+                  { type: "text", text: "B" },
+                  {
+                    type: "image",
+                    source: {
+                      type: "base64",
+                      media_type: "image/png",
+                      data: "AAAA",
+                    },
+                  },
+                ],
+              },
+              { type: "tool_result", tool_use_id: "b", content: null },
+              { type: "text", text: "and then" },
+            ],
+          },
+        ],
+      },
+      "anthropic",
+    );
+    expect(canonical.messages[0]?.content).toEqual([
+      {
+        type: "tool_result",
+        toolCallId: "a",
+        content: "A\nB\n[image attached]",
+        isError: true,
+      },
+      { type: "image", image: "data:image/png;base64,AAAA" },
+      { type: "tool_result", toolCallId: "b", content: "" },
+      { type: "text", text: "and then" },
+    ]);
+    // The token saver runs outside any try block, so it must not throw.
+    expect(() => compress(canonical.messages, true)).not.toThrow();
+  });
+
+  test("OpenAI tool messages accept content-part arrays", () => {
+    const canonical = toCanonical(
+      {
+        messages: [
+          {
+            role: "tool",
+            tool_call_id: "a",
+            content: [
+              { type: "text", text: "out" },
+              { type: "image_url", image_url: { url: "https://x.test/i.png" } },
+            ],
+          },
+        ],
+      },
+      "openai",
+    );
+    expect(canonical.messages[0]?.content).toEqual([
+      {
+        type: "tool_result",
+        toolCallId: "a",
+        content: "out\n[image attached]",
+      },
+      { type: "image", image: "https://x.test/i.png" },
+    ]);
+  });
+
+  test("OpenAI developer messages are system messages", () => {
+    const canonical = toCanonical(
+      { messages: [{ role: "developer", content: "rules" }] },
+      "openai",
+    );
+    expect(canonical.messages[0]?.role).toBe("system");
+  });
+});
+
+describe("FormatTranslator — generation controls", () => {
+  const openai = (extra: object) =>
+    toCanonical({ messages: [], ...extra }, "openai");
+  const anthropic = (extra: object) =>
+    toCanonical({ messages: [], ...extra }, "anthropic");
+
+  test("token limits: newest OpenAI field wins, nothing is invented", () => {
+    expect(openai({ max_completion_tokens: 77, max_tokens: 5 }).maxTokens).toBe(
+      77,
+    );
+    expect(openai({ max_tokens: 5 }).maxTokens).toBe(5);
+    expect(openai({ max_tokens: null }).maxTokens).toBeUndefined();
+    expect(anthropic({}).maxTokens).toBeUndefined();
+  });
+
+  test("tool choice", () => {
+    expect(openai({ tool_choice: "required" }).toolChoice).toBe("required");
+    expect(
+      openai({
+        tool_choice: { type: "function", function: { name: "f" } },
+      }).toolChoice,
+    ).toEqual({ name: "f" });
+    expect(anthropic({ tool_choice: { type: "any" } }).toolChoice).toBe(
+      "required",
+    );
+    expect(
+      anthropic({ tool_choice: { type: "tool", name: "f" } }).toolChoice,
+    ).toEqual({ name: "f" });
+    expect(openai({}).toolChoice).toBeUndefined();
+    expect(anthropic({}).toolChoice).toBeUndefined();
+  });
+
+  test("stop sequences", () => {
+    expect(openai({ stop: "X" }).stop).toEqual(["X"]);
+    expect(openai({ stop: ["X", "Y"] }).stop).toEqual(["X", "Y"]);
+    expect(openai({ stop: null }).stop).toBeUndefined();
+    expect(anthropic({ stop_sequences: ["Z"] }).stop).toEqual(["Z"]);
+    expect(anthropic({ stop_sequences: [] }).stop).toBeUndefined();
+  });
+
+  test("reasoning effort", () => {
+    expect(openai({ reasoning_effort: "high" }).reasoningEffort).toBe("high");
+    expect(openai({ reasoning: { effort: "low" } }).reasoningEffort).toBe(
+      "low",
+    );
+    expect(openai({}).reasoningEffort).toBeUndefined();
+    expect(
+      anthropic({ output_config: { effort: "max" } }).reasoningEffort,
+    ).toBe("max");
+    const budget = (budget_tokens: number) =>
+      anthropic({ thinking: { type: "enabled", budget_tokens } })
+        .reasoningEffort;
+    expect([budget(4_000), budget(16_000), budget(32_000)]).toEqual([
+      "low",
+      "medium",
+      "high",
+    ]);
+    expect(
+      anthropic({ thinking: { type: "adaptive" } }).reasoningEffort,
+    ).toBeUndefined();
+  });
+
+  test("request-level cache_control", () => {
+    const cache_control = { type: "ephemeral", ttl: "1h" };
+    expect(anthropic({ cache_control }).cacheControl).toEqual({
+      type: "ephemeral",
+      ttl: "1h",
+    });
+    expect(anthropic({}).cacheControl).toBeUndefined();
+  });
+});
+
+describe("FormatTranslator — reasoning and refusals", () => {
+  test("assistant reasoning survives from both formats", () => {
+    const expected = [
+      { type: "reasoning", text: "why" },
+      { type: "text", text: "answer" },
+    ];
+    expect(
+      toCanonical(
+        {
+          messages: [
+            { role: "assistant", content: "answer", reasoning_content: "why" },
+          ],
+        },
+        "openai",
+      ).messages[0]?.content as unknown,
+    ).toEqual(expected);
+    expect(
+      toCanonical(
+        {
+          messages: [
+            {
+              role: "assistant",
+              content: [
+                { type: "thinking", thinking: "why", signature: "s" },
+                { type: "text", text: "answer" },
+              ],
+            },
+          ],
+        },
+        "anthropic",
+      ).messages[0]?.content as unknown,
+    ).toEqual(expected);
+  });
+
+  const response: CanonicalResponse = {
+    message: {
+      role: "assistant",
+      content: [
+        { type: "reasoning", text: "why" },
+        { type: "text", text: "no" },
+        { type: "tool_call", id: "t", name: "f", arguments: "" },
+      ],
+    },
+    usage: {
+      inputTokens: 100,
+      outputTokens: 5,
+      cacheReadTokens: 70,
+      cacheWriteTokens: 20,
+    },
+    finishReason: "content_filter",
+  };
+
+  test("OpenAI response", () => {
+    expect(fromCanonical(response, "openai")).toMatchObject({
+      choices: [
+        {
+          message: {
+            content: "no",
+            reasoning_content: "why",
+            tool_calls: [{ function: { arguments: "{}" } }],
+          },
+          finish_reason: "content_filter",
+        },
+      ],
+      usage: {
+        prompt_tokens: 100,
+        completion_tokens: 5,
+        total_tokens: 105,
+        prompt_tokens_details: { cached_tokens: 70 },
+      },
+    });
+  });
+
+  test("Anthropic response", () => {
+    expect(fromCanonical(response, "anthropic")).toMatchObject({
+      content: [
+        { type: "thinking", thinking: "why" },
+        { type: "text", text: "no" },
+        { type: "tool_use", input: {} },
+      ],
+      stop_reason: "refusal",
+      usage: {
+        input_tokens: 10,
+        output_tokens: 5,
+        cache_read_input_tokens: 70,
+        cache_creation_input_tokens: 20,
+      },
+    });
   });
 });

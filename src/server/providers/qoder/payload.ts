@@ -32,9 +32,16 @@ function buildToolsParam(
   }));
 }
 
+function hasImage(content: unknown): boolean {
+  return (
+    Array.isArray(content) &&
+    content.some((part) => part?.type === "image_url" && part.image_url?.url)
+  );
+}
+
 /**
  * Hoist role:"system" messages out of the messages array (Qoder rejects
- * system in messages) and flatten any multipart content arrays.
+ * system in messages) and flatten multipart content, unless it has images.
  */
 export function normalizeMessages(messages: unknown[]): {
   messages: unknown[];
@@ -48,12 +55,15 @@ export function normalizeMessages(messages: unknown[]): {
   for (const msg of messages) {
     if (!msg || typeof msg !== "object") continue;
     const rec = msg as Record<string, unknown>;
-    const text = extractText(rec.content);
     if (rec.role === "system") {
+      const text = extractText(rec.content);
       if (text) systemParts.push(text);
       continue;
     }
-    out.push({ ...rec, content: text });
+    const content = hasImage(rec.content)
+      ? rec.content
+      : extractText(rec.content);
+    out.push({ ...rec, content });
   }
   return { messages: out, systemText: systemParts.join("\n\n") };
 }
@@ -81,9 +91,7 @@ export function extractText(content: unknown): string {
 function lastUserText(messages: unknown[]): string {
   for (let i = messages.length - 1; i >= 0; i--) {
     const m = messages[i] as { role?: string; content?: unknown } | undefined;
-    if (m?.role === "user" && typeof m.content === "string") {
-      return m.content;
-    }
+    if (m?.role === "user") return extractText(m.content);
   }
   return "";
 }
@@ -114,9 +122,13 @@ function stableChatRecordId(
       h.update("\0");
       h.update(rec.role);
     }
-    if (typeof rec.content === "string" && rec.content) {
+    if (rec.content) {
       h.update("\0");
-      h.update(rec.content);
+      h.update(
+        typeof rec.content === "string"
+          ? rec.content
+          : JSON.stringify(rec.content),
+      );
     }
   }
   if (tools) {
@@ -133,6 +145,41 @@ function stableChatRecordId(
 
 function truncate(s: string, n: number): string {
   return s && s.length > n ? `${s.slice(0, n)}...` : s || "";
+}
+
+const CJK =
+  /[\u1100-\u11ff\u2e80-\u9fff\uac00-\ud7af\uf900-\ufaff\uff00-\uffef]/g;
+
+/** About 4 characters per token, except CJK at one token per character. */
+function estimateTokens(prompt: unknown): number {
+  // An inline image is not billed by the length of its base64.
+  const text = JSON.stringify(prompt, (key, value) =>
+    key === "image_url" ? undefined : value,
+  );
+  const cjk = text.match(CJK)?.length ?? 0;
+  return cjk + (text.length - cjk) / 4;
+}
+
+/**
+ * The context size to ask for when the prompt outgrows the account's default,
+ * or null to keep the default. `context_config` lists the sizes a model has
+ * (200K, 400K, 1M). A bigger one can cost more, so take the smallest that fits.
+ */
+function pickContextTier(
+  modelConfig: QoderModelConfig,
+  prompt: unknown,
+): number | null {
+  const tiers = Object.values(modelConfig.context_config ?? {})
+    .map((tier) => Number(tier?.token_count ?? tier?.tokenCount))
+    .filter((size) => size > 0)
+    .sort((a, b) => a - b);
+  const current = Number(modelConfig.max_input_tokens) || tiers[0] || 0;
+  const larger = tiers.filter((size) => size > current);
+  if (larger.length === 0) return null;
+
+  const needed = estimateTokens(prompt) * 1.15;
+  if (needed <= current) return null;
+  return larger.find((size) => size >= needed) ?? larger.at(-1) ?? null;
 }
 
 /**
@@ -171,6 +218,11 @@ export function buildQoderRequestBody(
   const lastUser = lastUserText(messages);
   const sessionId = stableHash("qoder-session", userId, qoderKey);
   const recordId = stableChatRecordId(qoderKey, messages, tools, maxTokens);
+  const contextTier = pickContextTier(modelConfig, [
+    systemText,
+    messages,
+    tools,
+  ]);
 
   return {
     qoderKey,
@@ -195,7 +247,10 @@ export function buildQoderRequestBody(
       system: systemText,
       messages,
       tools: Array.isArray(tools) ? tools : [],
-      parameters: { max_tokens: maxTokens },
+      parameters: {
+        max_tokens: maxTokens,
+        ...(contextTier && { context_length: contextTier }),
+      },
       chat_context: {
         chatPrompt: "",
         imageUrls: null,
@@ -203,11 +258,16 @@ export function buildQoderRequestBody(
           context: [],
           modelConfig: { key: qoderKey, is_reasoning: isReasoning },
           originalContent: lastUser,
+          ...(contextTier && {
+            ideModelConfigOverride: { max_input_tokens: contextTier },
+          }),
         },
         features: [],
         text: lastUser,
       },
-      model_config: modelConfig,
+      model_config: contextTier
+        ? { ...modelConfig, max_input_tokens: contextTier }
+        : modelConfig,
       business: {
         product: "cli",
         version: "1.0.0",

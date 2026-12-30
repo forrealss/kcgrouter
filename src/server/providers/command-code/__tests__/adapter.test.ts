@@ -1,314 +1,355 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import type {
-  CanonicalContentPart,
-  CanonicalRequest,
-  CanonicalStreamChunk,
-} from "../../types";
+import { classifyError } from "../../retry";
+import type { CanonicalRequest, CanonicalStreamChunk } from "../../types";
 import { commandCodeAdapter } from "../adapter";
 
 const realFetch = globalThis.fetch;
-
-interface CommandCodeConfig {
-  workingDir: string;
-  date: string;
-  environment: string;
-}
-
-interface CommandCodeParams {
-  model: string;
-  max_tokens?: number;
-  stream: boolean;
-  temperature?: number;
-}
-
-interface CommandCodeBody {
-  threadId: string;
-  memory: string;
-  taste: string;
-  skills: string;
-  permissionMode: string;
-  config: CommandCodeConfig;
-  params: CommandCodeParams;
-}
-
-interface ForwardedMessage {
-  role: string;
-  content:
-    | string
-    | Array<
-        | { type: string; text?: string; image?: string }
-        | { type: string; image_url: { url: string } }
-      >;
-}
-
-interface ForwardedBody {
-  params: {
-    messages: ForwardedMessage[];
-  };
-}
-
-interface CapturedCall {
-  url: string;
-  headers: Record<string, string>;
-  body: CommandCodeBody;
-}
-
-let calls: CapturedCall[] = [];
-
-/** Reads the single captured call, failing loudly if the adapter never fetched. */
-function firstCall(): CapturedCall {
-  const call = calls[0];
-  if (!call) throw new Error("adapter did not issue a fetch");
-  return call;
-}
-
-/**
- * Abridged from a real api.commandcode.ai/alpha/generate response.
- * Newline-delimited JSON with NO `data: ` prefix — the adapter previously
- * filtered on that prefix and silently discarded every event.
- */
-const NDJSON_BODY = [
-  '{"type":"start"}',
-  '{"type":"start-step","request":{"body":{"maxOutputTokens":16}}}',
-  '{"type":"reasoning-start","id":"reasoning-0"}',
-  '{"type":"reasoning-delta","id":"reasoning-0","text":"The user wants me"}',
-  '{"type":"reasoning-delta","id":"reasoning-0","text":" to say hello"}',
-  '{"type":"reasoning-end","id":"reasoning-0"}',
-  '{"type":"text-start","id":"txt-0"}',
-  '{"type":"text-delta","id":"txt-0","text":"Hello"}',
-  '{"type":"text-end","id":"txt-0"}',
-  '{"type":"finish-step","finishReason":"length","usage":{"inputTokens":7416,"outputTokens":16,"totalTokens":7432}}',
-  '{"type":"finish","finishReason":"length","totalUsage":{"inputTokens":7416,"outputTokens":16}}',
-  "",
-].join("\n");
-
-function captureCall(url: string | URL | Request, init?: RequestInit) {
-  calls.push({
-    url: String(url),
-    headers: (init?.headers ?? {}) as Record<string, string>,
-    body: JSON.parse(String(init?.body)) as CommandCodeBody,
-  });
-}
-
-function stubFetch(status = 200, body = NDJSON_BODY) {
-  calls = [];
-  globalThis.fetch = (async (
-    url: string | URL | Request,
-    init?: RequestInit,
-  ) => {
-    captureCall(url, init);
-    return new Response(body, {
-      status,
-      headers: { "Content-Type": "text/event-stream" },
-    });
-  }) as typeof fetch;
-}
-
-/** Serves the body as discrete network chunks, to exercise line buffering. */
-function stubFetchChunks(chunks: string[]) {
-  calls = [];
-  globalThis.fetch = (async (
-    url: string | URL | Request,
-    init?: RequestInit,
-  ) => {
-    captureCall(url, init);
-    const stream = new ReadableStream<Uint8Array>({
-      start(controller) {
-        const encoder = new TextEncoder();
-        for (const chunk of chunks) controller.enqueue(encoder.encode(chunk));
-        controller.close();
-      },
-    });
-    return new Response(stream, { status: 200 });
-  }) as typeof fetch;
-}
-
-async function drain(
-  stream: ReadableStream<CanonicalStreamChunk>,
-): Promise<CanonicalStreamChunk[]> {
-  const out: CanonicalStreamChunk[] = [];
-  const reader = stream.getReader();
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    if (value) out.push(value);
-  }
-  return out;
-}
-
-const credential = { apiKey: "test-key" };
-
-const probeRequest: CanonicalRequest = {
-  messages: [{ role: "user", content: [{ type: "text", text: "test" }] }],
-  maxTokens: 16,
-  stream: true,
-};
-
 afterEach(() => {
   globalThis.fetch = realFetch;
 });
 
-describe("commandCodeAdapter request shape", () => {
-  test("sends the CLI-shaped top-level fields upstream expects", async () => {
-    stubFetch();
-    await commandCodeAdapter.send(probeRequest, credential, "glm-5");
+const SESSION_HEADER = "CommandCode-Session-Id";
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-/;
+const credential = { apiKey: "test-key", accountId: "acc_1" };
 
-    const { body } = firstCall();
-    expect(typeof body.threadId).toBe("string");
-    expect(body.threadId.length).toBeGreaterThan(0);
-    expect(body.memory).toBe("");
-    // These three were missing before and made upstream reject the request.
-    expect(body.taste).toBe("");
-    expect(body.skills).toBe("");
-    expect(body.permissionMode).toBe("standard");
+const probeRequest: CanonicalRequest = {
+  messages: [{ role: "user", content: [{ type: "text", text: "test" }] }],
+  stream: true,
+};
+
+interface CapturedCall {
+  url: string;
+  init: RequestInit & { timeout?: unknown };
+  headers: Record<string, string>;
+  body: Record<string, unknown> & { messages: Record<string, unknown>[] };
+}
+
+const JSON_REPLY = JSON.stringify({
+  choices: [
+    {
+      message: {
+        role: "assistant",
+        content: "Hello",
+        reasoning_content: "The user wants me to say hello",
+      },
+      finish_reason: "length",
+    },
+  ],
+  usage: { prompt_tokens: 7416, completion_tokens: 16 },
+});
+
+const sse = (value: unknown) => `data: ${JSON.stringify(value)}\n\n`;
+const delta = (d: unknown, finish_reason: string | null = null) =>
+  sse({ choices: [{ delta: d, finish_reason }] });
+
+/** Serves the body as discrete network chunks, to exercise line buffering. */
+function stubFetch(chunks: string[] = [JSON_REPLY], status = 200) {
+  const calls: CapturedCall[] = [];
+  globalThis.fetch = (async (url: string, init: RequestInit) => {
+    calls.push({
+      url,
+      init,
+      headers: init.headers as Record<string, string>,
+      body: JSON.parse(String(init.body)),
+    });
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (const chunk of chunks) controller.enqueue(Buffer.from(chunk));
+        controller.close();
+      },
+    });
+    return new Response(stream, { status });
+  }) as unknown as typeof fetch;
+  return calls;
+}
+
+function only(calls: CapturedCall[]): CapturedCall {
+  const call = calls[0];
+  if (!call || calls.length !== 1) {
+    throw new Error(`expected one fetch, got ${calls.length}`);
+  }
+  return call;
+}
+
+async function sent(
+  req: Partial<CanonicalRequest> = {},
+  model = "zai-org/GLM-5.4",
+  cred: typeof credential = credential,
+): Promise<CapturedCall> {
+  const calls = stubFetch();
+  await commandCodeAdapter.send({ ...probeRequest, ...req }, cred, model);
+  return only(calls);
+}
+
+async function drain(stream: ReadableStream<CanonicalStreamChunk>) {
+  const chunks: CanonicalStreamChunk[] = [];
+  let error: unknown;
+  try {
+    for await (const chunk of stream) chunks.push(chunk);
+  } catch (err) {
+    error = err;
+  }
+  return { chunks, error };
+}
+
+const stream = (model = "zai-org/GLM-5.4") =>
+  commandCodeAdapter.sendStream(probeRequest, credential, model);
+
+const failure = (promise: Promise<unknown>) =>
+  promise.then(
+    () => {
+      throw new Error("expected a rejection");
+    },
+    (err: unknown) => err,
+  );
+
+describe("commandCodeAdapter request", () => {
+  test("posts OpenAI chat completions to the Provider API", async () => {
+    const { url, headers, body } = await sent({
+      tools: [{ name: "Read", description: "d", parameters: { type: "x" } }],
+    });
+
+    expect(url).toBe("https://api.commandcode.ai/provider/v1/chat/completions");
+    expect(Object.keys(headers).sort()).toEqual([
+      "Authorization",
+      SESSION_HEADER,
+      "Content-Type",
+    ]);
+    expect(headers.Authorization).toBe("Bearer test-key");
+    // send() is never a stream, even when the request asked for one.
+    expect(body).toEqual({
+      model: "zai-org/GLM-5.4",
+      messages: [{ role: "user", content: "test" }],
+      stream: false,
+      tools: [
+        {
+          type: "function",
+          function: {
+            name: "Read",
+            description: "d",
+            parameters: { type: "x" },
+          },
+        },
+      ],
+    });
   });
 
-  test("config.environment is the fixed enum, not the host platform", async () => {
-    stubFetch();
-    await commandCodeAdapter.send(probeRequest, credential, "glm-5");
-
-    expect(firstCall().body.config.environment).toBe("external");
-    expect(firstCall().body.config.environment).not.toBe(process.platform);
-  });
-
-  test("forwards probe params without mangling them", async () => {
-    stubFetch();
-    await commandCodeAdapter.send(probeRequest, credential, "glm-5");
-
-    const { params } = firstCall().body;
-    expect(params.model).toBe("glm-5");
-    expect(params.max_tokens).toBe(16);
-    expect(params.stream).toBe(true);
-    expect(params.temperature).toBe(0.3);
-  });
-
-  test("passes slashed model IDs through unchanged", async () => {
-    stubFetch();
-    await commandCodeAdapter.send(
+  test("uses the provider's base URL and asks for usage when streaming", async () => {
+    const calls = stubFetch([delta({ content: "x" })]);
+    await commandCodeAdapter.sendStream(
       probeRequest,
       credential,
-      "xiaomi/mimo-v2.5-pro",
+      "Qwen/Qwen3.8-Max",
+      "https://proxy.example/",
     );
 
-    expect(firstCall().body.params.model).toBe("xiaomi/mimo-v2.5-pro");
+    const { url, body, headers } = only(calls);
+    expect(url).toBe("https://proxy.example/provider/v1/chat/completions");
+    expect(body.model).toBe("Qwen/Qwen3.8-Max");
+    expect(body.stream).toBe(true);
+    expect(body.stream_options).toEqual({ include_usage: true });
+    expect(headers[SESSION_HEADER]).toMatch(UUID);
   });
 
-  test("uses the CLI fingerprint headers on send", async () => {
-    stubFetch();
-    await commandCodeAdapter.send(probeRequest, credential, "glm-5");
-
-    const { url, headers } = firstCall();
-    expect(url).toBe("https://api.commandcode.ai/alpha/generate");
-    expect(headers.Authorization).toBe("Bearer test-key");
-    expect(headers["x-command-code-version"]).toBe("0.33.2");
-    expect(headers["x-cli-environment"]).toBe("external");
-    // Bun's default UA is an obvious proxy fingerprint.
-    expect(headers["User-Agent"]).toBe("node");
+  test("clamps max_tokens and forwards temperature only when sent", async () => {
+    const { body } = await sent({ maxTokens: 500_000, temperature: 0 });
+    expect(body.max_tokens).toBe(200_000);
+    expect(body.temperature).toBe(0);
+    expect((await sent({ maxTokens: 0 })).body).not.toHaveProperty(
+      "max_tokens",
+    );
   });
 
-  test("uses the same headers on sendStream", async () => {
-    stubFetch();
-    await commandCodeAdapter.sendStream(probeRequest, credential, "glm-5");
-
-    const { headers } = firstCall();
-    expect(headers["x-command-code-version"]).toBe("0.33.2");
-    expect(headers["x-cli-environment"]).toBe("external");
-    expect(headers["User-Agent"]).toBe("node");
+  test("forwards stop and tool_choice, the latter only with tools", async () => {
+    const tools = [{ name: "Read" }];
+    const { body } = await sent({
+      tools,
+      toolChoice: { name: "Read" },
+      stop: ["END"],
+    });
+    expect(body.stop).toEqual(["END"]);
+    expect(body.tool_choice).toEqual({
+      type: "function",
+      function: { name: "Read" },
+    });
+    expect((await sent({ tools, toolChoice: "none" })).body.tool_choice).toBe(
+      "none",
+    );
+    expect((await sent({ toolChoice: "none" })).body).not.toHaveProperty(
+      "tool_choice",
+    );
   });
 
-  test("throws on non-2xx so callers can surface the failure", async () => {
-    stubFetch(400, '{"error":"bad request"}');
+  test("the session id is stable per conversation and account", async () => {
+    const id = async (...args: Parameters<typeof sent>) =>
+      (await sent(...args)).headers[SESSION_HEADER];
+    const base = await id();
 
-    await expect(
-      commandCodeAdapter.send(probeRequest, credential, "glm-5"),
-    ).rejects.toThrow(/Command Code API error 400/);
+    expect(base).toMatch(UUID);
+    expect(
+      await id({
+        messages: [
+          ...probeRequest.messages,
+          { role: "assistant", content: [{ type: "text", text: "yes" }] },
+          { role: "user", content: [{ type: "text", text: "more" }] },
+        ],
+      }),
+    ).toBe(base);
+    expect(
+      await id({
+        messages: [{ role: "user", content: [{ type: "text", text: "b" }] }],
+      }),
+    ).not.toBe(base);
+    expect(
+      await id({}, "m", { apiKey: "test-key", accountId: "acc_2" }),
+    ).not.toBe(base);
+    // Rotating the key keeps the session: the key must not leak into the id.
+    expect(await id({}, "m", { apiKey: "other-key", accountId: "acc_1" })).toBe(
+      base,
+    );
+    expect(await id({ messages: [] })).toMatch(UUID);
+  });
+
+  test("forwards images for every model", async () => {
+    const image = "data:image/png;base64,abc123";
+    for (const model of ["moonshotai/Kimi-K3", "deepseek/deepseek-v4-pro"]) {
+      const { body } = await sent(
+        {
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "describe" },
+                { type: "image", image },
+              ],
+            },
+          ],
+        },
+        model,
+      );
+      expect(body.messages[0]?.content).toEqual([
+        { type: "text", text: "describe" },
+        { type: "image_url", image_url: { url: image } },
+      ]);
+    }
+  });
+
+  test("requires reasoning on assistant turns for MiMo models only", async () => {
+    const messages: CanonicalRequest["messages"] = [
+      ...probeRequest.messages,
+      { role: "assistant", content: [{ type: "text", text: "a" }] },
+      {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "because" },
+          { type: "text", text: "b" },
+        ],
+      },
+    ];
+    const reasoning = async (model: string) =>
+      (await sent({ messages }, model)).body.messages.map(
+        (m) => m.reasoning_content,
+      );
+
+    expect(await reasoning("deepseek/deepseek-v4-pro")).toEqual([
+      undefined,
+      undefined,
+      "because",
+    ]);
+    expect(await reasoning("xiaomi/mimo-v2.6-pro")).toEqual([
+      undefined,
+      "(prior reasoning summary unavailable)",
+      "because",
+    ]);
+  });
+
+  test("gives long generations more than Bun's own fetch timeout", async () => {
+    expect((await sent()).init.timeout).toBe(false);
+    const calls = stubFetch([delta({ content: "x" })]);
+    await stream();
+    await stream("claude-opus-5-6");
+    expect(calls.map((c) => c.init.timeout)).toEqual([false, false]);
   });
 });
 
-describe("commandCodeAdapter send() response parsing", () => {
-  test("extracts text from newline-delimited JSON without a data: prefix", async () => {
-    stubFetch();
-    const res = await commandCodeAdapter.send(
-      probeRequest,
-      credential,
-      "xiaomi/mimo-v2.5-pro",
-    );
-
-    // The regression: this returned [] because every line was filtered out
-    // for not starting with "data: ".
-    expect(res.message.content).toEqual([{ type: "text", text: "Hello" }]);
+describe("commandCodeAdapter Claude models", () => {
+  const anthropicReply = JSON.stringify({
+    content: [{ type: "text", text: "Hi" }],
+    stop_reason: "end_turn",
+    usage: { input_tokens: 1, output_tokens: 1 },
   });
 
-  test("keeps reasoning tokens out of the assistant message", async () => {
-    stubFetch();
+  test("go to the Messages endpoint with the session header", async () => {
+    const calls = stubFetch([anthropicReply]);
     const res = await commandCodeAdapter.send(
       probeRequest,
       credential,
-      "glm-5",
+      "claude-sonnet-5-6",
     );
+    await stream("claude-sonnet-5-6");
 
-    const text = res.message.content
-      .filter((p): p is { type: "text"; text: string } => p.type === "text")
-      .map((p) => p.text)
-      .join("");
-    expect(text).toBe("Hello");
-    expect(text).not.toContain("The user wants me");
+    expect(res.message.content).toEqual([{ type: "text", text: "Hi" }]);
+    expect(calls).toHaveLength(2);
+    for (const { url, headers } of calls) {
+      expect(url).toBe("https://api.commandcode.ai/provider/v1/messages");
+      expect(headers["x-api-key"]).toBe("test-key");
+      expect(headers["anthropic-version"]).toBeDefined();
+      expect(headers[SESSION_HEADER]).toMatch(UUID);
+    }
   });
 
-  test("reads the nested usage shape", async () => {
-    stubFetch();
-    const res = await commandCodeAdapter.send(
-      probeRequest,
-      credential,
-      "glm-5",
+  test("report errors as Command Code", async () => {
+    stubFetch(['{"error":{"message":"refused"}}'], 403);
+    const err = await failure(
+      commandCodeAdapter.send(probeRequest, credential, "claude-sonnet-5-6"),
     );
-
-    expect(res.usage).toEqual({ inputTokens: 7416, outputTokens: 16 });
+    expect(String(err)).toContain("Command Code API error 403: {");
+    expect(classifyError(err)).toBe("request");
   });
+});
 
-  test("maps the upstream finishReason", async () => {
+describe("commandCodeAdapter response", () => {
+  test("parses text, reasoning, usage and finish reason", async () => {
     stubFetch();
-    const res = await commandCodeAdapter.send(
-      probeRequest,
-      credential,
-      "glm-5",
-    );
-
-    expect(res.finishReason).toBe("length");
-  });
-
-  test("maps the AI SDK 'tool-calls' finish reason", async () => {
-    stubFetch(
-      200,
-      [
-        '{"type":"text-delta","text":"x"}',
-        '{"type":"finish","finishReason":"tool-calls"}',
-      ].join("\n"),
-    );
-    const res = await commandCodeAdapter.send(
-      probeRequest,
-      credential,
-      "glm-5",
-    );
-
-    expect(res.finishReason).toBe("tool_call");
+    const res = await commandCodeAdapter.send(probeRequest, credential, "m");
+    expect(res).toEqual({
+      message: {
+        role: "assistant",
+        content: [
+          { type: "reasoning", text: "The user wants me to say hello" },
+          { type: "text", text: "Hello" },
+        ],
+      },
+      usage: { inputTokens: 7416, outputTokens: 16 },
+      finishReason: "length",
+    });
   });
 
   test("collects tool calls", async () => {
-    stubFetch(
-      200,
-      [
-        '{"type":"tool-call","toolCallId":"tc_1","toolName":"Read","input":{"path":"a.ts"}}',
-        '{"type":"finish","finishReason":"tool-calls"}',
-      ].join("\n"),
-    );
-    const res = await commandCodeAdapter.send(
-      probeRequest,
-      credential,
-      "glm-5",
-    );
-
+    stubFetch([
+      JSON.stringify({
+        choices: [
+          {
+            message: {
+              content: null,
+              reasoning: "alternate field name",
+              tool_calls: [
+                {
+                  id: "tc_1",
+                  type: "function",
+                  function: { name: "Read", arguments: '{"path":"a.ts"}' },
+                },
+              ],
+            },
+            finish_reason: "tool_calls",
+          },
+        ],
+      }),
+    ]);
+    const res = await commandCodeAdapter.send(probeRequest, credential, "m");
+    expect(res.finishReason).toBe("tool_call");
     expect(res.message.content).toEqual([
+      { type: "reasoning", text: "alternate field name" },
       {
         type: "tool_call",
         id: "tc_1",
@@ -318,292 +359,84 @@ describe("commandCodeAdapter send() response parsing", () => {
     ]);
   });
 
-  test("still tolerates data:-prefixed SSE framing", async () => {
-    stubFetch(
-      200,
-      [
-        'data: {"type":"text-delta","text":"Hi"}',
-        "",
-        'data: {"type":"finish","finishReason":"stop"}',
-        "",
-        "data: [DONE]",
-      ].join("\n"),
-    );
-    const res = await commandCodeAdapter.send(
-      probeRequest,
-      credential,
-      "glm-5",
-    );
+  test("streams events split across chunks, without a final newline", async () => {
+    const body =
+      delta({ reasoning: "hm" }) +
+      delta({ content: "Hel" }) +
+      delta({ content: "lo" }, "stop") +
+      sse({
+        choices: [],
+        usage: { prompt_tokens: 5, completion_tokens: 2 },
+      }).trimEnd();
+    stubFetch(body.match(/[\s\S]{1,17}/g) ?? []);
 
-    expect(res.message.content).toEqual([{ type: "text", text: "Hi" }]);
-    expect(res.finishReason).toBe("stop");
-  });
-
-  test("ignores blank lines and unparseable noise", async () => {
-    stubFetch(
-      200,
-      [
-        "",
-        "not json at all",
-        '{"type":"text-delta","text":"ok"}',
-        "{broken json",
-        '{"type":"finish","finishReason":"stop"}',
-      ].join("\n"),
-    );
-    const res = await commandCodeAdapter.send(
-      probeRequest,
-      credential,
-      "glm-5",
-    );
-
-    expect(res.message.content).toEqual([{ type: "text", text: "ok" }]);
+    const { chunks, error } = await drain(await stream());
+    expect(error).toBeUndefined();
+    expect(chunks).toEqual([
+      { reasoning: "hm" },
+      { delta: "Hel" },
+      { delta: "lo" },
+      { finishReason: "stop" },
+      { usage: { inputTokens: 5, outputTokens: 2 } },
+    ]);
   });
 });
 
-describe("commandCodeAdapter sendStream() parsing", () => {
-  test("forwards text deltas but not reasoning deltas", async () => {
-    stubFetch();
-    const chunks = await drain(
-      await commandCodeAdapter.sendStream(probeRequest, credential, "glm-5"),
-    );
-
-    const text = chunks.map((c) => c.delta ?? "").join("");
-    expect(text).toBe("Hello");
-    expect(text).not.toContain("to say hello");
-  });
-
-  test("reassembles events split across chunk boundaries", async () => {
-    // Split mid-JSON: previously the partial line was dropped outright.
-    stubFetchChunks([
-      '{"type":"text-delta","te',
-      'xt":"Hel"}\n{"type":"text-delta","text":"lo"}\n',
-      '{"type":"finish","finishReason":"stop"}\n',
-    ]);
-
-    const chunks = await drain(
-      await commandCodeAdapter.sendStream(probeRequest, credential, "glm-5"),
-    );
-
-    expect(chunks.map((c) => c.delta ?? "").join("")).toBe("Hello");
-  });
-
-  test("flushes a trailing line with no final newline", async () => {
-    stubFetchChunks(['{"type":"text-delta","text":"tail"}']);
-
-    const chunks = await drain(
-      await commandCodeAdapter.sendStream(probeRequest, credential, "glm-5"),
-    );
-
-    expect(chunks.map((c) => c.delta ?? "").join("")).toBe("tail");
-  });
-
-  test("emits usage and finish reason", async () => {
-    stubFetch();
-    const chunks = await drain(
-      await commandCodeAdapter.sendStream(probeRequest, credential, "glm-5"),
-    );
-
-    expect(chunks.some((c) => c.finishReason === "length")).toBe(true);
-    expect(
-      chunks.some(
-        (c) => c.usage?.inputTokens === 7416 && c.usage?.outputTokens === 16,
-      ),
-    ).toBe(true);
-  });
-
-  test("emits tool call chunks from tool-input events", async () => {
-    stubFetch(
-      200,
-      [
-        '{"type":"tool-input-start","id":"tc_1","toolName":"Read"}',
-        '{"type":"tool-input-delta","id":"tc_1","delta":"{\\"path\\":\\"/f"}',
-        '{"type":"tool-input-delta","id":"tc_1","delta":"oo.txt\\"}"}',
-        '{"type":"tool-call","toolCallId":"tc_1","toolName":"Read","input":{"path":"/foo.txt"}}',
-        '{"type":"finish","finishReason":"tool-calls"}',
-      ].join("\n"),
-    );
-
-    const chunks = await drain(
-      await commandCodeAdapter.sendStream(probeRequest, credential, "glm-5"),
-    );
-
-    expect(chunks.some((c) => c.toolCallStart?.toolName === "Read")).toBe(true);
-    expect(
-      chunks.some(
-        (c) =>
-          c.toolCallDelta?.toolCallId === "tc_1" &&
-          c.toolCallDelta?.arguments?.includes("path"),
-      ),
-    ).toBe(true);
-    expect(chunks.some((c) => c.finishReason === "tool_call")).toBe(true);
-  });
-
-  test("emits full tool call when no tool-input deltas precede it", async () => {
-    stubFetch(
-      200,
-      [
-        '{"type":"tool-call","toolCallId":"tc_1","toolName":"Read","input":{"path":"a.ts"}}',
-        '{"type":"finish","finishReason":"tool-calls"}',
-      ].join("\n"),
-    );
-
-    const chunks = await drain(
-      await commandCodeAdapter.sendStream(probeRequest, credential, "glm-5"),
-    );
-
-    expect(chunks.some((c) => c.toolCallStart?.toolName === "Read")).toBe(true);
-    expect(
-      chunks.some((c) => c.toolCallDelta?.arguments === '{"path":"a.ts"}'),
-    ).toBe(true);
-    expect(chunks.some((c) => c.finishReason === "tool_call")).toBe(true);
-  });
-});
-
-describe("image handling", () => {
-  test("sends image parts for vision model mimo-v2.5", async () => {
-    let capturedBody: unknown = null;
-    globalThis.fetch = (async (_url: string, init: RequestInit) => {
-      capturedBody = JSON.parse(init.body as string);
-      const stream = new ReadableStream({
-        start(c) {
-          c.enqueue(
-            new TextEncoder().encode('{"type":"text-delta","text":"ok"}\n'),
-          );
-          c.enqueue(
-            new TextEncoder().encode(
-              '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":1,"outputTokens":1}}\n',
-            ),
-          );
-          c.close();
-        },
-      });
-      return new Response(stream, { status: 200 });
-    }) as unknown as typeof fetch;
-
-    await commandCodeAdapter.send(
-      {
-        stream: false,
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "describe this image" },
-              {
-                type: "image_url",
-                image_url: { url: "data:image/png;base64,abc123" },
-              },
-            ] as unknown as CanonicalContentPart[],
-          },
-        ],
-      },
-      { apiKey: "k" },
-      "xiaomi/mimo-v2.5",
-    );
-
-    const body = capturedBody as ForwardedBody;
-    const userMsg = body.params.messages.find(
-      (m: ForwardedMessage) => m.role === "user",
-    ) as ForwardedMessage;
-    expect(Array.isArray(userMsg.content)).toBe(true);
-    expect(userMsg.content).toEqual([
-      { type: "text", text: "describe this image" },
-      { type: "image", image: "data:image/png;base64,abc123" },
+describe("commandCodeAdapter errors", () => {
+  test("shows the text of a refusal", async () => {
+    stubFetch([delta({ refusal: "cannot help" }, "content_filter")]);
+    const { chunks } = await drain(await stream());
+    expect(chunks).toEqual([
+      { delta: "cannot help" },
+      { finishReason: "content_filter" },
     ]);
   });
 
-  test("sends plain string for non-vision model", async () => {
-    let capturedBody: unknown = null;
-    globalThis.fetch = (async (_url: string, init: RequestInit) => {
-      capturedBody = JSON.parse(init.body as string);
-      const stream = new ReadableStream({
-        start(c) {
-          c.enqueue(
-            new TextEncoder().encode('{"type":"text-delta","text":"ok"}\n'),
-          );
-          c.enqueue(
-            new TextEncoder().encode(
-              '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":1,"outputTokens":1}}\n',
-            ),
-          );
-          c.close();
-        },
-      });
-      return new Response(stream, { status: 200 });
-    }) as unknown as typeof fetch;
+  const body = (code: string) =>
+    JSON.stringify({
+      error: { message: "no", type: "permission_error", code },
+    });
 
-    await commandCodeAdapter.send(
-      {
-        stream: false,
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "hello" },
-              {
-                type: "image_url",
-                image_url: { url: "data:image/png;base64,abc" },
-              },
-            ] as unknown as CanonicalContentPart[],
-          },
-        ],
-      },
-      { apiKey: "k" },
-      "deepseek/deepseek-v4-pro",
-    );
+  test("only an account-level 403 counts against the account", async () => {
+    for (const [status, code, kind] of [
+      [403, "content_policy_refused", "request"],
+      [403, "model_region_unavailable", "request"],
+      [403, "upgrade_required", "auth"],
+      [401, "invalid_api_key", "auth"],
+      [400, "unsupported_model", "request"],
+      [429, "rate_limited", "rate_limit"],
+    ] as const) {
+      stubFetch([body(code)], status);
+      const sendError = await failure(
+        commandCodeAdapter.send(probeRequest, credential, "m"),
+      );
+      stubFetch([body(code)], status);
+      const streamError = await failure(stream());
 
-    const body = capturedBody as ForwardedBody;
-    const userMsg = body.params.messages.find(
-      (m: ForwardedMessage) => m.role === "user",
-    ) as ForwardedMessage;
-    expect(typeof userMsg.content).toBe("string");
-    expect(userMsg.content).toBe("hello");
+      for (const err of [sendError, streamError]) {
+        expect(String(err)).toContain(`Command Code API error ${status}: `);
+        expect(String(err)).toContain(code);
+        expect(classifyError(err)).toBe(kind);
+      }
+    }
   });
 
-  test("excludes mimo-v2.5-pro from vision", async () => {
-    let capturedBody: unknown = null;
-    globalThis.fetch = (async (_url: string, init: RequestInit) => {
-      capturedBody = JSON.parse(init.body as string);
-      const stream = new ReadableStream({
-        start(c) {
-          c.enqueue(
-            new TextEncoder().encode('{"type":"text-delta","text":"ok"}\n'),
-          );
-          c.enqueue(
-            new TextEncoder().encode(
-              '{"type":"finish","finishReason":"stop","totalUsage":{"inputTokens":1,"outputTokens":1}}\n',
-            ),
-          );
-          c.close();
-        },
-      });
-      return new Response(stream, { status: 200 });
-    }) as unknown as typeof fetch;
+  test("an error inside a 200 response is thrown, not swallowed", async () => {
+    const error = { statusCode: 503, message: "overloaded" };
 
-    await commandCodeAdapter.send(
-      {
-        stream: false,
-        messages: [
-          {
-            role: "user",
-            content: [
-              { type: "text", text: "hello" },
-              {
-                type: "image_url",
-                image_url: { url: "data:image/png;base64,abc" },
-              },
-            ] as unknown as CanonicalContentPart[],
-          },
-        ],
-      },
-      { apiKey: "k" },
-      "xiaomi/mimo-v2.5-pro",
-    );
+    stubFetch([JSON.stringify({ type: "error", error })]);
+    await expect(
+      commandCodeAdapter.send(probeRequest, credential, "m"),
+    ).rejects.toThrow("Command Code API error 503: overloaded");
 
-    const body = capturedBody as ForwardedBody;
-    const userMsg = body.params.messages.find(
-      (m: ForwardedMessage) => m.role === "user",
-    ) as ForwardedMessage;
-    expect(typeof userMsg.content).toBe("string");
-    expect(userMsg.content).toBe("hello");
+    stubFetch([sse({ error })]);
+    const first = await drain(await stream());
+    expect(first.chunks).toEqual([]);
+    expect(first.error).toMatchObject({ status: 503 });
+
+    stubFetch([delta({ content: "part" }) + sse({ error })]);
+    const later = await drain(await stream());
+    expect(later.chunks).toEqual([{ delta: "part" }]);
+    expect(later.error).toMatchObject({ status: 503 });
   });
 });

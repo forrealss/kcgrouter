@@ -9,7 +9,8 @@ requests (OpenAI-compatible & Anthropic-compatible) to upstream AI providers bas
 Single-user, self-contained: all data (providers, credentials, combos, usage history,
 quotas, settings) stored locally in `bun:sqlite` — no external database dependency.
 
-Supports 5 provider transports: `openai`, `anthropic`, `gemini`, `kiro`, `command-code`.
+Supports 8 provider transports: `openai`, `anthropic`, `gemini`, `kiro`,
+`command-code`, `mimo`, `qoder`, `antigravity`.
 
 ## Stack
 
@@ -56,7 +57,7 @@ Client (CLI tool / curl)
 │    ├── FormatTranslator (OpenAI ↔ Anthropic ↔ Canonical)
 │    ├── TokenSaver (compress tool_result messages)      │
 │    ├── ComboEngine (resolve target → fallback chain)   │
-│    ├── Provider Adapter (openai/anthropic/gemini/kiro/cc)
+│    ├── Provider Adapter (one per transport)            │
 │    ├── UsageRecorder (log to bun:sqlite)               │
 │    └── QuotaTracker (rolling-window token tracking)    │
 │                                                        │
@@ -158,13 +159,24 @@ port applies to production/daemon runs (`bun start`, `kcgrouter`).
 
 Each transport has a dedicated adapter in `src/server/providers/<transport>/`:
 
-- **openai** — Standard OpenAI chat completions API
+- **openai** — OpenAI chat completions API; model-specific rules apply to `api.openai.com` only
 - **anthropic** — Anthropic Messages API
-- **gemini** — Google Gemini API
-- **kiro** — Kiro-specific adapter with custom SSE handling
-- **command-code** — Command/Code adapter
+- **gemini** — Google Gemini API (API key)
+- **kiro** — Kiro adapter over AWS EventStream frames (see `docs/provider/kiro.md`)
+- **command-code** — Command Code Provider API: OpenAI format on `/provider/v1/chat/completions`,
+  `claude-*` models through the anthropic adapter on `/provider/v1/messages`
+- **mimo** — Xiaomi MiMo, OpenAI format with its own limits
+- **qoder** — Qoder, COSY-signed requests from a Personal Access Token
+- **antigravity** — Google Cloud Code via OAuth; shares request/stream code with gemini
+  (`gemini/shared.ts`)
+
+`openai-chat.ts` holds the OpenAI wire format shared by openai, mimo, and command-code.
 
 Adapters implement a common interface: `send()` for non-streaming and `sendStream()` for streaming.
+
+The five builtin providers are seeded from their `config.ts` and `models.ts`. Seeders only insert
+missing rows, so a changed `baseUrl`, limit, or model id also needs a migration
+(see `026`/`027` in `src/db/migrations/`); `src/db/__tests__/migrations.test.ts` checks this.
 
 ## Common Tasks
 

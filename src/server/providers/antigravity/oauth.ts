@@ -7,8 +7,8 @@
  *   2. The user opens the URL in a browser and consents
  *   3. Google redirects to the local callback with ?code=...
  *   4. The code is exchanged for access/refresh tokens
- *   5. loadCodeAssist resolves the user's Cloud Code projectId (best effort,
- *      falling back to a generated id) and onboarding is kicked off
+ *   5. loadCodeAssist resolves the user's Cloud Code projectId (best effort);
+ *      an account without one is onboarded, which creates it
  *
  * The client id/secret are the public CLI credentials of the Antigravity IDE —
  * the same constants 9router ships.
@@ -16,6 +16,8 @@
 
 import { randomBytes } from "node:crypto";
 import { createServer, type Server } from "node:http";
+import { setTimeout as sleep } from "node:timers/promises";
+import { ANTIGRAVITY_USER_AGENT } from "./config";
 
 // --- Constants (public Antigravity IDE CLI client) ---
 
@@ -566,6 +568,94 @@ export async function refreshAccessToken(
 
 // --- Step 4: post-exchange onboarding (projectId resolution) ---
 
+const ONBOARD_ATTEMPTS = 5;
+const ONBOARD_POLL_MS = 2_000;
+const PROJECT_CALL_TIMEOUT_MS = 15_000;
+
+/** Cloud Code returns the project as a plain id or as `{ id }`. */
+export function extractProjectId(project: unknown): string | undefined {
+  const id =
+    project && typeof project === "object"
+      ? (project as { id?: unknown }).id
+      : project;
+  return (typeof id === "string" && id.trim()) || undefined;
+}
+
+interface CodeAssistInfo {
+  cloudaicompanionProject?: unknown;
+  paidTier?: { id?: string };
+  currentTier?: { id?: string };
+  allowedTiers?: { isDefault?: boolean; id?: string }[];
+}
+
+interface OnboardOperation {
+  done?: boolean;
+  response?: { cloudaicompanionProject?: unknown };
+}
+
+/**
+ * Finds the account's Cloud Code project, onboarding the account when it has
+ * none yet. Best effort: undefined when Google gives no project, on any error,
+ * and when `signal` ends the search early.
+ */
+export async function resolveProjectId(
+  accessToken: string,
+  signal?: AbortSignal,
+): Promise<string | undefined> {
+  const post = async <T>(url: string, body: unknown): Promise<T | null> => {
+    const timeout = AbortSignal.timeout(PROJECT_CALL_TIMEOUT_MS);
+    const res = await fetch(url, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json",
+        "User-Agent": ANTIGRAVITY_USER_AGENT,
+        "x-request-source": "local",
+      },
+      body: JSON.stringify(body),
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+    return res.ok ? ((await res.json()) as T) : null;
+  };
+  const metadata = getOAuthClientMetadata();
+  const load = () => post<CodeAssistInfo>(LOAD_CODE_ASSIST_URL, { metadata });
+
+  try {
+    const info = await load();
+    if (!info) return undefined;
+    const existing = extractProjectId(info.cloudaicompanionProject);
+    if (existing) return existing;
+
+    const tierId =
+      info.paidTier?.id ||
+      info.currentTier?.id ||
+      info.allowedTiers?.find((t) => t.isDefault)?.id ||
+      "legacy-tier";
+
+    // onboardUser is a long-running operation: the same request is repeated
+    // for as long as Google answers `done: false`.
+    for (let attempt = 1; attempt <= ONBOARD_ATTEMPTS; attempt++) {
+      const operation = await post<OnboardOperation>(ONBOARD_USER_URL, {
+        tier_id: tierId,
+        metadata,
+      });
+      if (operation?.done !== false) {
+        const created = extractProjectId(
+          operation?.response?.cloudaicompanionProject,
+        );
+        if (created) return created;
+        break;
+      }
+      if (attempt < ONBOARD_ATTEMPTS)
+        await sleep(ONBOARD_POLL_MS, null, { signal });
+    }
+
+    return extractProjectId((await load())?.cloudaicompanionProject);
+  } catch {
+    return undefined;
+  }
+}
+
 export async function retrieveUserInfo(
   accessToken: string,
 ): Promise<{ email?: string; projectId?: string }> {
@@ -583,63 +673,5 @@ export async function retrieveUserInfo(
     // non-fatal
   }
 
-  // Load Code Assist to resolve the Cloud Code project
-  let projectId = "";
-  let tierId = "legacy-tier";
-  const loadHeaders = {
-    Authorization: `Bearer ${accessToken}`,
-    "Content-Type": "application/json",
-    "User-Agent": "antigravity/ide/2.11.0 darwin/arm64",
-    "x-request-source": "local",
-  };
-
-  try {
-    const loadRes = await fetch(LOAD_CODE_ASSIST_URL, {
-      method: "POST",
-      headers: loadHeaders,
-      body: JSON.stringify({ metadata: getOAuthClientMetadata() }),
-    });
-    if (loadRes.ok) {
-      const data = (await loadRes.json()) as {
-        cloudaicompanionProject?: { id?: string } | string;
-        allowedTiers?: { isDefault?: boolean; id?: string }[];
-      };
-      projectId =
-        typeof data.cloudaicompanionProject === "string"
-          ? data.cloudaicompanionProject
-          : (data.cloudaicompanionProject?.id ?? "");
-      const defaultTier = data.allowedTiers?.find((t) => t.isDefault && t.id);
-      if (defaultTier?.id) tierId = defaultTier.id.trim();
-    }
-  } catch {
-    // non-fatal — the adapter generates a fallback projectId
-  }
-
-  // Fire-and-forget onboarding (matching 9router): required for brand-new
-  // Google accounts before the Cloud Code API will serve them.
-  if (projectId) {
-    void (async () => {
-      for (let i = 0; i < 10; i++) {
-        try {
-          const onboardRes = await fetch(ONBOARD_USER_URL, {
-            method: "POST",
-            headers: loadHeaders,
-            body: JSON.stringify({
-              tierId,
-              metadata: getOAuthClientMetadata(),
-            }),
-          });
-          if (onboardRes.ok) {
-            const result = (await onboardRes.json()) as { done?: boolean };
-            if (result.done === true) break;
-          }
-        } catch {
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 5000));
-      }
-    })();
-  }
-
-  return { email, projectId: projectId || undefined };
+  return { email, projectId: await resolveProjectId(accessToken) };
 }

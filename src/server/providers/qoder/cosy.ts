@@ -109,11 +109,15 @@ function computeSigPath(requestUrl: string): string {
 }
 
 /**
- * Generate a fresh machine UUID. Persisted on the connection record so
- * every request from the same auth carries the same machineId.
+ * Machine id of an account, UUID-shaped. Qoder keeps its model queue per
+ * machine, so a new id after every restart would lose the place in the queue.
+ * Derived from the user id, which every request already carries in Cosy-User.
  */
-export function generateMachineId(): string {
-  return randomUUID();
+export function deriveMachineId(userId: string): string {
+  const h = createHash("sha256")
+    .update(`qoder-machine\0${userId}`)
+    .digest("hex");
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-5${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
 /**
@@ -123,12 +127,15 @@ export function generateMachineId(): string {
  *   empty Buffer.
  * @param requestUrl Full request URL (used for sigPath).
  * @param creds Credentials used for signing.
+ * @param signatureBody Signed in place of the body, for the one endpoint
+ *   (image upload) that wants something else there.
  * @returns Header map ready to merge onto fetch().
  */
 export function buildCosyHeaders(
   body: Buffer | Uint8Array | string,
   requestUrl: string,
   creds: CosyCreds,
+  signatureBody?: string,
 ): Record<string, string> {
   if (!creds?.userId) throw new Error("cosy: user id is empty");
   if (!creds?.authToken) throw new Error("cosy: auth token is empty");
@@ -160,10 +167,10 @@ export function buildCosyHeaders(
   const payloadB64 = Buffer.from(payloadJson, "utf8").toString("base64");
 
   const sigPath = computeSigPath(requestUrl);
-  const sigInput = `${payloadB64}\n${cosyKey}\n${timestamp}\n${bodyBuf.toString("latin1")}\n${sigPath}`;
+  const sigInput = `${payloadB64}\n${cosyKey}\n${timestamp}\n${signatureBody ?? bodyBuf.toString("latin1")}\n${sigPath}`;
   const sig = md5Hex(Buffer.from(sigInput, "latin1"));
 
-  const machineId = creds.machineId || generateMachineId();
+  const machineId = creds.machineId || deriveMachineId(creds.userId);
   const bodyHash = md5Hex(bodyBuf);
   const bodyLength = String(bodyBuf.length);
 

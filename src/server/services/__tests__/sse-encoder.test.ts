@@ -368,3 +368,108 @@ describe("encodeOpenAIStream failure handling", () => {
     expect(seen).toEqual([{ inputTokens: 5, outputTokens: 1 }]);
   });
 });
+
+/** Reads like a client that is slower than the upstream. */
+async function collectSlowly(
+  stream: ReadableStream<Uint8Array>,
+): Promise<string> {
+  let out = "";
+  for await (const bytes of stream) {
+    out += new TextDecoder().decode(bytes);
+    await Bun.sleep(1);
+  }
+  return out;
+}
+
+describe("encodeOpenAIStream completion", () => {
+  test("a tool call without arguments ends with valid JSON", async () => {
+    const raw = await collect(
+      encodeOpenAIStream(
+        sourceOf([
+          { toolCallStart: { toolCallId: "a", toolName: "list" } },
+          { toolCallStart: { toolCallId: "b", toolName: "read" } },
+          { toolCallDelta: { toolCallId: "b", arguments: '{"p":1}' } },
+          { finishReason: "tool_call" },
+        ]),
+        opts,
+      ),
+    );
+    const args = ["", ""];
+    for (const line of raw.split("\n")) {
+      if (!line.startsWith("data: {")) continue;
+      const delta = JSON.parse(line.slice(6)).choices[0]?.delta;
+      for (const tc of delta?.tool_calls ?? []) {
+        args[tc.index] += tc.function.arguments ?? "";
+      }
+    }
+    expect(args).toEqual(["{}", '{"p":1}']);
+  });
+
+  test("content_filter is passed on", async () => {
+    const raw = await collect(
+      encodeOpenAIStream(sourceOf([{ finishReason: "content_filter" }]), opts),
+    );
+    expect(raw).toContain('"finish_reason":"content_filter"');
+  });
+
+  test("the completion hook receives a source error once", async () => {
+    const errors: unknown[] = [];
+    await collect(
+      encodeOpenAIStream(
+        failingSourceAfter([{ delta: "a" }], "boom"),
+        opts,
+        (_usage, err) => {
+          errors.push(err);
+        },
+      ),
+    );
+    expect(errors.map((e) => (e as Error).message)).toEqual(["boom"]);
+  });
+
+  test("a connection lost after the finish reason is still a success", async () => {
+    const errors: unknown[] = [];
+    const raw = await collect(
+      encodeOpenAIStream(
+        failingSourceAfter([{ delta: "a" }, { finishReason: "stop" }], "x"),
+        opts,
+        (_usage, err) => {
+          errors.push(err);
+        },
+      ),
+    );
+    expect(errors).toEqual([undefined]);
+    expect(raw).not.toContain('"error"');
+  });
+
+  test("a lost connection drops none of the frames before it", async () => {
+    const tool = await collectSlowly(
+      encodeOpenAIStream(
+        failingSourceAfter(
+          [
+            { toolCallStart: { toolCallId: "a", toolName: "list" } },
+            { finishReason: "tool_call" },
+          ],
+          "reset",
+        ),
+        opts,
+      ),
+    );
+    expect(tool).toContain('"finish_reason":"tool_calls"');
+
+    const text = await collectSlowly(
+      encodeOpenAIStream(failingSourceAfter([{ delta: "Hi" }], "reset"), opts),
+    );
+    expect(text).toContain('"content":"Hi"');
+  });
+
+  test("chunks without a frame do not stall the stream", async () => {
+    const usage = { inputTokens: 1, outputTokens: 1 };
+    const raw = await collect(
+      encodeOpenAIStream(
+        sourceOf([{ delta: "a" }, { usage }, { usage }, { delta: "b" }]),
+        opts,
+      ),
+    );
+    expect(raw).toContain('"content":"b"');
+  });
+});

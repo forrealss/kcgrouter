@@ -11,20 +11,22 @@
  *      reflects the weekly limit instead of a 5h window), so free-tier
  *      accounts skip per-model rows entirely.
  *
- *   2. `v1internal:retrieveUserQuotaSummary` — weekly buckets (Gemini weekly,
- *      Claude & GPT weekly). Works on every tier.
+ *   2. `v1internal:retrieveUserQuotaSummary` — weekly and 5h ("session")
+ *      buckets per model family. Works on every tier.
  *
  * Fractions are normalized to a 0–1000 base like 9router, so `used`/`total`
  * read as promille of the window consumed. Rows follow kcgrouter's
  * ProviderQuota shape (name/used/total/resetAt/kind), which the QuotaCard
  * renders as progress windows.
  *
- * Free-tier reconciliation (kept from 9router #3892): on Google's Free
- * Starter tier retrieveUserQuotaSummary buggily reports remainingFraction: 1
- * even after the starter quota is depleted and every model 429s. When every
- * model of a family is exhausted while the weekly row claims availability,
- * force the weekly row to exhausted with the models' max reset time.
+ * Reconciliation (9router): the summary can claim headroom while every model of
+ * a family is already exhausted. Per-model rows track the 5h window, so that
+ * forces the family's session row to exhausted and leaves the weekly row alone.
  */
+
+import { ANTIGRAVITY_CLIENT_VERSION, ANTIGRAVITY_USER_AGENT } from "./config";
+import { antigravityModels, resolveWireModel } from "./models";
+import { extractProjectId } from "./oauth";
 
 export const ANTIGRAVITY_QUOTA_BASE_URL =
   "https://daily-cloudcode-pa.googleapis.com";
@@ -34,31 +36,16 @@ export const RETRIEVE_USER_QUOTA_SUMMARY_URL = `${ANTIGRAVITY_QUOTA_BASE_URL}/v1
 export const LOAD_CODE_ASSIST_URL =
   "https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist";
 
-export const ANTIGRAVITY_IDE_USER_AGENT = "antigravity/ide/2.11.0 darwin/arm64";
-
 /** Normalize remaining fractions to this base (9router convention). */
 const TOTAL_BASE = 1000;
 
 /** Mirrors the IDE request the quota endpoints expect (9router CLIENT_METADATA). */
 const CLIENT_METADATA = { ideType: 9, pluginType: 2, platform: 3 };
 
-/** Models surfaced on the quota card — must match the seeded catalog ids. */
-const IMPORTANT_MODELS = new Set([
-  "gemini-3.8-flash-high",
-  "gemini-3.8-flash-medium",
-  "gemini-3.8-flash-low",
-  "gemini-3.7-flash-high",
-  "gemini-3.7-flash-medium",
-  "gemini-3.7-flash-low",
-  "gemini-3.6-flash-high",
-  "gemini-3.6-flash-medium",
-  "gemini-3.6-flash-low",
-  "gemini-3.5-flash-high",
-  "gemini-pro-agent",
-  "claude-sonnet-4-6",
-  "claude-opus-4-6-thinking",
-  "gpt-oss-120b-medium",
-]);
+/** Models surfaced on the quota card: the catalog, under either of its ids. */
+const CATALOG_MODELS = new Set(
+  antigravityModels.flatMap((m) => [m.id, resolveWireModel(m.id)]),
+);
 
 export interface ModelQuota {
   /** Promille of the per-model window already consumed (0–1000). */
@@ -139,7 +126,7 @@ export function parseModelQuotas(
 
   for (const [modelKey, info] of Object.entries(data.models)) {
     if (!info || info.isInternal) continue;
-    if (!IMPORTANT_MODELS.has(modelKey)) continue;
+    if (!CATALOG_MODELS.has(modelKey)) continue;
     if (!info.quotaInfo) continue;
 
     const fraction = Number(info.quotaInfo.remainingFraction);
@@ -171,30 +158,30 @@ interface WeeklyGroup {
   buckets?: Array<{
     bucketId?: string;
     displayName?: string;
+    /** "weekly", "5h" or "daily". */
+    window?: string;
     disabled?: boolean;
     remainingFraction?: number;
     resetTime?: unknown;
+    /** Newer payloads nest the two fields above in here. */
+    remaining?: { remainingFraction?: number; resetTime?: unknown };
   }>;
 }
 
-/** Group display-name → stable weekly row. First match wins. */
-const GROUP_MATCHERS: Array<{
-  pattern: RegExp;
-  key: string;
-  displayName: string;
-}> = [
-  { pattern: /gemini/i, key: "gemini_weekly", displayName: "Gemini (Weekly)" },
-  {
-    pattern: /claude|gpt/i,
-    key: "claude_gpt_weekly",
-    displayName: "Claude & GPT (Weekly)",
-  },
+/**
+ * Group display-name → stable row keys. First match wins, so Argon (which has
+ * its own quota) must come before the broader Gemini pattern.
+ */
+const GROUP_MATCHERS = [
+  { pattern: /argon/i, key: "gemini_argon", displayName: "Gemini 4 Argon" },
+  { pattern: /gemini/i, key: "gemini", displayName: "Gemini" },
+  { pattern: /claude|gpt/i, key: "claude_gpt", displayName: "Claude & GPT" },
 ];
 
 /**
- * Map a retrieveUserQuotaSummary payload into normalized weekly rows. Pure —
- * safe to unit-test. Groups may live at data.groups or
- * data.quotaSummary.groups; weekly buckets are identified by "weekly" in the
+ * Map a retrieveUserQuotaSummary payload into normalized weekly and session
+ * (5h) rows. Pure — safe to unit-test. Groups may live at data.groups or
+ * data.quotaSummary.groups; the window comes from `window` or from the
  * bucketId/displayName text.
  */
 export function parseWeeklyQuotaSummary(
@@ -216,62 +203,64 @@ export function parseWeeklyQuotaSummary(
     for (const bucket of Array.isArray(group.buckets) ? group.buckets : []) {
       if (!bucket || typeof bucket !== "object") continue;
 
-      const bucketText =
-        `${bucket.bucketId ?? ""} ${bucket.displayName ?? ""}`.toLowerCase();
-      if (!bucketText.includes("weekly")) continue;
-      if (bucket.disabled === true) continue;
+      const windowText =
+        `${bucket.window ?? ""} ${bucket.bucketId ?? ""} ${bucket.displayName ?? ""}`.toLowerCase();
+      const isWeekly = windowText.includes("weekly");
+      if (!isWeekly && !/5h|five hour|daily/.test(windowText)) continue;
+      // Google disables the session bucket once the weekly one is used up.
+      if (bucket.disabled === true && isWeekly) continue;
 
-      const fraction = Number(bucket.remainingFraction);
+      const fraction = bucket.disabled
+        ? 0
+        : Number(
+            bucket.remaining?.remainingFraction ?? bucket.remainingFraction,
+          );
       if (!Number.isFinite(fraction)) continue;
 
-      for (const matcher of GROUP_MATCHERS) {
-        if (!matcher.pattern.test(displayName)) continue;
-        if (result[matcher.key]) break; // first matching bucket per family wins
+      const family = GROUP_MATCHERS.find((m) => m.pattern.test(displayName));
+      if (!family) continue;
+      const key = `${family.key}_${isWeekly ? "weekly" : "session"}`;
+      if (result[key]) continue; // first matching bucket per window wins
 
-        const clamped = Math.min(Math.max(fraction, 0), 1);
-        const remaining = Math.round(TOTAL_BASE * clamped);
-        result[matcher.key] = {
-          used: Math.max(0, TOTAL_BASE - remaining),
-          total: TOTAL_BASE,
-          resetAt: parseResetTime(bucket.resetTime),
-          remainingPercentage: clamped * 100,
-          displayName: matcher.displayName,
-        };
-        break;
-      }
+      const clamped = Math.min(Math.max(fraction, 0), 1);
+      result[key] = {
+        used: TOTAL_BASE - Math.round(TOTAL_BASE * clamped),
+        total: TOTAL_BASE,
+        resetAt: parseResetTime(
+          bucket.remaining?.resetTime ?? bucket.resetTime,
+        ),
+        remainingPercentage: clamped * 100,
+        displayName: `${family.displayName} (${isWeekly ? "Weekly" : "5h"})`,
+      };
     }
   }
 
   return result;
 }
 
-// --- free-tier reconciliation (9router #3892) ---
+// --- reconciliation with per-model state ---
 
 /**
- * Reconcile weekly rows against per-model state: if every model of a family
- * is exhausted until a future reset, the weekly limit cannot still be
- * available — Google's free tier reports remainingFraction: 1 even after the
- * quota is depleted. Pure — mutates and returns `weekly`.
+ * If every model of a family is exhausted, its 5h window cannot still be
+ * available, whatever the summary says. Pure — mutates and returns `rows`.
  */
-export function reconcileWeeklyAgainstModels(
+export function reconcileSessionRows(
   modelQuotas: Record<string, ModelQuota>,
-  weekly: Record<string, WeeklyQuota>,
+  rows: Record<string, WeeklyQuota>,
 ): Record<string, WeeklyQuota> {
   const entries = Object.entries(modelQuotas);
-  const geminiModels = entries.filter(
-    ([key]) => key.startsWith("gemini-") && !key.includes("image"),
-  );
-  const claudeModels = entries.filter(([key]) => key.startsWith("claude-"));
+  const isArgon = (id: string) => id.startsWith("gemini-4-argon");
 
   const reconcileFamily = (
-    family: Array<[string, ModelQuota]>,
-    weeklyRow: WeeklyQuota,
+    row: WeeklyQuota | undefined,
+    isMember: (id: string) => boolean,
   ) => {
-    if (family.length === 0) return;
+    const family = entries.filter(([id]) => isMember(id));
+    if (!row || family.length === 0) return;
     const allExhausted = family.every(
       ([, quota]) => (quota.remainingPercentage ?? 0) === 0,
     );
-    if (!allExhausted || weeklyRow.remainingPercentage <= 0) return;
+    if (!allExhausted || row.remainingPercentage <= 0) return;
 
     const maxResetAt = family.reduce<string | null>((max, [, quota]) => {
       if (!quota.resetAt) return max;
@@ -279,19 +268,21 @@ export function reconcileWeeklyAgainstModels(
       return max;
     }, null);
 
-    weeklyRow.used = weeklyRow.total;
-    weeklyRow.remainingPercentage = 0;
-    if (maxResetAt) weeklyRow.resetAt = maxResetAt;
+    row.used = row.total;
+    row.remainingPercentage = 0;
+    if (maxResetAt) row.resetAt = maxResetAt;
   };
 
-  if (weekly.gemini_weekly) {
-    reconcileFamily(geminiModels, weekly.gemini_weekly);
-  }
-  if (weekly.claude_gpt_weekly) {
-    reconcileFamily(claudeModels, weekly.claude_gpt_weekly);
-  }
+  reconcileFamily(rows.gemini_argon_session, isArgon);
+  reconcileFamily(
+    rows.gemini_session,
+    (id) => id.startsWith("gemini-") && !isArgon(id),
+  );
+  reconcileFamily(rows.claude_gpt_session, (id) =>
+    /^(claude|gpt-oss)-/.test(id),
+  );
 
-  return weekly;
+  return rows;
 }
 
 // --- network layer ---
@@ -310,9 +301,9 @@ async function postJson(
       headers: {
         Authorization: `Bearer ${accessToken}`,
         "Content-Type": "application/json",
-        "User-Agent": ANTIGRAVITY_IDE_USER_AGENT,
+        "User-Agent": ANTIGRAVITY_USER_AGENT,
         "X-Client-Name": "antigravity",
-        "X-Client-Version": "2.11.0",
+        "X-Client-Version": ANTIGRAVITY_CLIENT_VERSION,
       },
       body: JSON.stringify(body),
       signal: controller.signal,
@@ -330,14 +321,6 @@ interface SubscriptionInfo {
   currentTier?: { name?: string };
   paidTier?: { id?: string };
   cloudaicompanionProject?: string | { id?: string };
-}
-
-function extractProjectId(info: SubscriptionInfo | null): string | null {
-  const project = info?.cloudaicompanionProject;
-  if (typeof project === "string") return project.trim() || null;
-  if (project && typeof project === "object" && typeof project.id === "string")
-    return project.id.trim() || null;
-  return null;
 }
 
 /**
@@ -367,7 +350,7 @@ export async function fetchAntigravityQuota(
       loaded.ok && loaded.data && typeof loaded.data === "object"
         ? (loaded.data as SubscriptionInfo)
         : null;
-    projectId = projectId || extractProjectId(subscription) || undefined;
+    projectId ||= extractProjectId(subscription?.cloudaicompanionProject);
 
     const modelSettled = await postJson(
       FETCH_AVAILABLE_MODELS_URL,
@@ -402,7 +385,7 @@ export async function fetchAntigravityQuota(
         ? parseWeeklyQuotaSummary(weeklySettled.data as QuotaSummaryPayload)
         : {};
 
-    reconcileWeeklyAgainstModels(modelQuotas, weekly);
+    reconcileSessionRows(modelQuotas, weekly);
 
     const quotas: Record<string, ModelQuota | WeeklyQuota> = {
       ...modelQuotas,

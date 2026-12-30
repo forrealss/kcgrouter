@@ -8,6 +8,7 @@
  */
 
 import { existsSync } from "node:fs";
+import { resolveModelLimits } from "./model-limits";
 import {
   type CLIToolDefinition,
   commandExists,
@@ -23,6 +24,16 @@ import {
 const BASE_URL_KEY = "ANTHROPIC_BASE_URL";
 const AUTH_TOKEN_KEY = "ANTHROPIC_AUTH_TOKEN";
 const MODEL_KEY = "ANTHROPIC_MODEL";
+const HAIKU_KEY = "ANTHROPIC_DEFAULT_HAIKU_MODEL";
+const CONTEXT_KEY = "CLAUDE_CODE_MAX_CONTEXT_TOKENS";
+/**
+ * Copy of the CONTEXT_KEY value written here, which tells it apart from one the
+ * user set. Claude Code ignores it.
+ */
+const CONTEXT_MARKER = "KCGROUTER_CONTEXT_TOKENS";
+
+/** Window Claude Code assumes for a model id it does not recognise. */
+const ASSUMED_CONTEXT_WINDOW = 1_000_000;
 
 // Role slots shown in the form; each maps to its own env key.
 // needle is matched (case-insensitive) against model ids when the generic
@@ -32,25 +43,21 @@ const ROLE_SLOTS = [
     envKey: "ANTHROPIC_DEFAULT_FABLE_MODEL",
     label: "Claude Fable",
     needle: "fable",
-    defaultValue: "cc/claude-fable-5",
   },
   {
     envKey: "ANTHROPIC_DEFAULT_OPUS_MODEL",
     label: "Claude Opus",
     needle: "opus",
-    defaultValue: "cc/claude-opus-5",
   },
   {
     envKey: "ANTHROPIC_DEFAULT_SONNET_MODEL",
     label: "Claude Sonnet",
     needle: "sonnet",
-    defaultValue: "cc/claude-sonnet-5",
   },
   {
-    envKey: "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+    envKey: HAIKU_KEY,
     label: "Claude Haiku",
     needle: "haiku",
-    defaultValue: "cc/claude-haiku-4-5-20251001",
   },
 ] as const;
 
@@ -63,8 +70,43 @@ const RESET_ENV_KEYS = [
   BASE_URL_KEY,
   AUTH_TOKEN_KEY,
   MODEL_KEY,
+  CONTEXT_MARKER,
   ...ROLE_SLOTS.map((slot) => slot.envKey),
 ];
+
+/**
+ * The CLAUDE_CODE_MAX_CONTEXT_TOKENS value the configured models need, or null
+ * when Claude Code's own assumption is fine.
+ *
+ * One variable covers every role, so the smallest window wins. Haiku only runs
+ * small background tasks and counts only when nothing else is set. Ids that
+ * carry a Claude model name are recognised by Claude Code and ignore it.
+ */
+function contextTokensFor(env: Record<string, unknown>): string | null {
+  const slots = ROLE_SLOTS.map((slot) => slot.envKey).filter(
+    (key) => key !== HAIKU_KEY && env[key],
+  );
+  const keys = env[MODEL_KEY]
+    ? [MODEL_KEY]
+    : slots.length > 0
+      ? slots
+      : [HAIKU_KEY];
+
+  let smallest = ASSUMED_CONTEXT_WINDOW;
+  for (const key of keys) {
+    const id = env[key];
+    if (typeof id !== "string" || /\/claude-[^/]*$/.test(id)) continue;
+    const window = resolveModelLimits(id)?.contextWindow;
+    if (window && window < smallest) smallest = window;
+  }
+  return smallest < ASSUMED_CONTEXT_WINDOW ? String(smallest) : null;
+}
+
+/** Whether the context variable is ours to change: absent, or as we left it. */
+function ownsContextTokens(env: Record<string, unknown>): boolean {
+  const current = env[CONTEXT_KEY];
+  return current === undefined || current === env[CONTEXT_MARKER];
+}
 
 function getConfigPath(): string {
   return homedirPath(".claude", "settings.json");
@@ -120,6 +162,7 @@ function apply(args: ToolApplyArgs): void {
   }
 
   const env = (config.env ?? {}) as Record<string, unknown>;
+  const managesContext = ownsContextTokens(env);
 
   // Claude Code appends /v1/messages itself, so the base URL is the root.
   env[BASE_URL_KEY] = normalizeRouterBaseUrl(args.baseUrl);
@@ -155,18 +198,27 @@ function apply(args: ToolApplyArgs): void {
     }
   }
 
+  if (managesContext) {
+    const contextTokens = contextTokensFor(env);
+    for (const key of [CONTEXT_KEY, CONTEXT_MARKER]) {
+      if (contextTokens) env[key] = contextTokens;
+      else delete env[key];
+    }
+  }
+
   config.env = env;
   writeJson(configPath, config);
 }
 
 function remove(): void {
+  // Broken JSON reads as an empty config, which has nothing of ours in it.
   const config = readJsonc(getConfigPath());
   const env = config.env as Record<string, unknown> | undefined;
-  if (env) {
-    for (const key of RESET_ENV_KEYS) delete env[key];
-    if (Object.keys(env).length === 0) delete config.env;
-    else config.env = env;
-  }
+  if (!env || !RESET_ENV_KEYS.some((key) => key in env)) return;
+
+  if (ownsContextTokens(env)) delete env[CONTEXT_KEY];
+  for (const key of RESET_ENV_KEYS) delete env[key];
+  if (Object.keys(env).length === 0) delete config.env;
   writeJson(getConfigPath(), config);
 }
 
@@ -181,7 +233,6 @@ export const claudeTool: CLIToolDefinition = {
     roleSlots: ROLE_SLOTS.map((slot) => ({
       envKey: slot.envKey,
       label: slot.label,
-      defaultValue: slot.defaultValue,
     })),
   },
   getConfigPath,

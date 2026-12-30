@@ -24,6 +24,9 @@ import * as m022 from "./migrations/022_add_oauth_fields";
 import * as m023 from "./migrations/023_add_antigravity_provider";
 import * as m024 from "./migrations/024_create_thought_signatures";
 import * as m025 from "./migrations/025_create_webauthn_credentials";
+import * as m026 from "./migrations/026_refresh_builtin_endpoints";
+import * as m027 from "./migrations/027_refresh_model_catalogs";
+import * as m028 from "./migrations/028_clear_thought_signatures";
 import * as s001 from "./seeders/001_seed_builtin_providers";
 import * as s002 from "./seeders/002_seed_default_app_settings";
 import * as s003 from "./seeders/003_seed_provider_models";
@@ -44,7 +47,7 @@ interface SeederModule {
   seed: () => void;
 }
 
-const migrations: MigrationModule[] = [
+export const migrations: MigrationModule[] = [
   m001,
   m002,
   m003,
@@ -70,6 +73,9 @@ const migrations: MigrationModule[] = [
   m023,
   m024,
   m025,
+  m026,
+  m027,
+  m028,
 ].sort((a, b) => a.id - b.id);
 
 const seeders: SeederModule[] = [s001, s002, s003, s004, s005];
@@ -85,37 +91,52 @@ function ensureMigrationsTable(): void {
   `);
 }
 
-export function runMigrations(): void {
-  ensureMigrationsTable();
-
-  for (const migration of migrations) {
-    const applied = get<MigrationRow>(
-      "SELECT id FROM _migrations WHERE id = ?",
-      migration.id,
-    );
-    if (!applied) {
-      // Split into individual statements so ALTER TABLE failures (e.g. duplicate
-      // column from a backfilled migration 001) don't block the rest.
-      const statements = migration.sql
-        .split(";")
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0);
-      for (const stmt of statements) {
-        try {
-          getDb().exec(stmt);
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : String(err);
-          if (msg.includes("duplicate column")) continue;
-          throw err;
-        }
-      }
-      getDb().run("INSERT INTO _migrations (id, applied_at) VALUES (?, ?)", [
-        migration.id,
-        new Date().toISOString(),
-      ]);
-      console.log(`Migration ${migration.id} applied`);
+function applyMigration(migration: MigrationModule): void {
+  // Split into individual statements so ALTER TABLE failures (e.g. duplicate
+  // column from a backfilled migration 001) don't block the rest.
+  const statements = migration.sql
+    .split(";")
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0);
+  for (const stmt of statements) {
+    try {
+      getDb().exec(stmt);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes("duplicate column")) continue;
+      throw err;
     }
   }
+  getDb().run("INSERT INTO _migrations (id, applied_at) VALUES (?, ?)", [
+    migration.id,
+    new Date().toISOString(),
+  ]);
+}
+
+export function applyMigrations(list: MigrationModule[] = migrations): void {
+  ensureMigrationsTable();
+
+  // Some migrations rebuild `providers` with DROP TABLE. With foreign keys on,
+  // that deletes every row and cascades to accounts, models, combo members and
+  // usage. The pragma is a no-op inside a transaction, so it is set out here.
+  getDb().exec("PRAGMA foreign_keys = OFF");
+  try {
+    for (const migration of list) {
+      const applied = get<MigrationRow>(
+        "SELECT id FROM _migrations WHERE id = ?",
+        migration.id,
+      );
+      if (applied) continue;
+      getDb().transaction(() => applyMigration(migration))();
+      console.log(`Migration ${migration.id} applied`);
+    }
+  } finally {
+    getDb().exec("PRAGMA foreign_keys = ON");
+  }
+}
+
+export function runMigrations(): void {
+  applyMigrations();
 
   for (const seeder of seeders) {
     seeder.seed();

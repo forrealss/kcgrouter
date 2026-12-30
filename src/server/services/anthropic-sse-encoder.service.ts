@@ -1,4 +1,9 @@
-import type { CanonicalStreamChunk } from "../providers/types";
+import type { CanonicalStreamChunk, CanonicalUsage } from "../providers/types";
+import {
+  ANTHROPIC_STOP_REASON,
+  toAnthropicUsage,
+} from "./format-translator.service";
+import type { FrameSink } from "./sse-encoder.service";
 
 /**
  * Serializes canonical stream chunks into Anthropic Messages API SSE bytes.
@@ -41,33 +46,11 @@ export const ANTHROPIC_ERROR_FRAME: Uint8Array = encoder.encode(
   'event: error\ndata: {"type":"error","error":{"type":"api_error","message":"Upstream stream failed before completion."}}\n\n',
 );
 
-/**
- * The two controller shapes used here (TransformStream's transform() and the
- * outer ReadableStream's pull()) share `enqueue`; only the outer one also
- * has `close`. Accepting the minimal surface keeps the block helpers usable
- * from both.
- */
-interface EnqueueController {
-  enqueue(chunk: Uint8Array): void;
-}
-
 function frame(event: string, payload: unknown): Uint8Array {
   return encoder.encode(
     `event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`,
   );
 }
-
-const STOP_REASON_MAP: Record<
-  NonNullable<CanonicalStreamChunk["finishReason"]>,
-  string
-> = {
-  stop: "end_turn",
-  length: "max_tokens",
-  tool_call: "tool_use",
-  // Anthropic has no "error" stop reason; fall back to end_turn so the
-  // sequence still terminates cleanly for clients that ignore `error` events.
-  error: "end_turn",
-};
 
 function newMessageId(): string {
   return `msg_${crypto.randomUUID().replace(/-/g, "").slice(0, 24)}`;
@@ -131,15 +114,12 @@ function contentBlockStopBytes(index: number): Uint8Array {
 
 function messageDeltaBytes(
   stopReason: string,
-  usage: { inputTokens: number; outputTokens: number },
+  usage: CanonicalUsage,
 ): Uint8Array {
   return frame("message_delta", {
     type: "message_delta",
     delta: { stop_reason: stopReason, stop_sequence: null },
-    usage: {
-      input_tokens: usage.inputTokens,
-      output_tokens: usage.outputTokens,
-    },
+    usage: toAnthropicUsage(usage),
   });
 }
 
@@ -156,20 +136,29 @@ export interface AnthropicEncodeOptions {
  * guaranteeing the message_start → … → message_stop contract even when the
  * source stream is empty or fails midway.
  *
+ * `onComplete` runs exactly once. It receives an error when the source failed
+ * before finishing; a client disconnect is reported without one.
+ *
  * When `collectedChunks` is provided, each chunk is pushed into it for
  * post-stream usage recording — avoids an extra collecting-reader wrapper.
  */
 export function encodeAnthropicStream(
   source: ReadableStream<CanonicalStreamChunk>,
   options: AnthropicEncodeOptions,
-  onComplete?: (usage: { inputTokens: number; outputTokens: number }) => void,
+  onComplete?: (usage: CanonicalUsage, error?: unknown) => void,
   collectedChunks?: CanonicalStreamChunk[],
 ): ReadableStream<Uint8Array> {
   const messageId = newMessageId();
 
   let messageStartSent = false;
   let finishSent = false;
-  const usage = { inputTokens: 0, outputTokens: 0 };
+  /**
+   * Set once the source reports a finish reason; content after it is ignored.
+   * message_delta waits for the end of the stream because upstreams send the
+   * usage it carries after the finish reason.
+   */
+  let stopReason: string | null = null;
+  const usage: CanonicalUsage = { inputTokens: 0, outputTokens: 0 };
 
   // Anthropic content blocks are strictly sequential: a block must stop
   // before the next index starts. Track the single open text/thinking block
@@ -179,7 +168,7 @@ export function encodeAnthropicStream(
   const toolBlockIndexByCallId = new Map<string, number>();
   let nextBlockIndex = 0;
 
-  function stopOpenBlocks(controller: EnqueueController) {
+  function stopOpenBlocks(controller: FrameSink) {
     if (thinkingBlockIndex !== null) {
       controller.enqueue(contentBlockStopBytes(thinkingBlockIndex));
       thinkingBlockIndex = null;
@@ -195,7 +184,7 @@ export function encodeAnthropicStream(
   }
 
   /** Emits message_delta + message_stop. Safe to call once; idempotent. */
-  function finish(controller: EnqueueController, stopReason: string) {
+  function finish(controller: FrameSink) {
     if (finishSent) return;
     if (!messageStartSent) {
       controller.enqueue(messageStartBytes(options.model, messageId));
@@ -203,171 +192,180 @@ export function encodeAnthropicStream(
     }
     finishSent = true;
     stopOpenBlocks(controller);
-    controller.enqueue(messageDeltaBytes(stopReason, usage));
+    controller.enqueue(messageDeltaBytes(stopReason ?? "end_turn", usage));
     controller.enqueue(messageStopBytes());
   }
 
-  const sseTransform = new TransformStream<CanonicalStreamChunk, Uint8Array>({
-    transform(chunk, controller) {
-      collectedChunks?.push(chunk);
+  function encode(chunk: CanonicalStreamChunk, controller: FrameSink) {
+    collectedChunks?.push(chunk);
 
-      if (!messageStartSent) {
-        controller.enqueue(messageStartBytes(options.model, messageId));
-        messageStartSent = true;
+    if (!messageStartSent) {
+      controller.enqueue(messageStartBytes(options.model, messageId));
+      messageStartSent = true;
+    }
+
+    if (chunk.usage) Object.assign(usage, chunk.usage);
+    if (stopReason !== null) return;
+
+    // Thinking / reasoning block — opened by `reasoning` chunks (which may
+    // carry an empty string to signal a block start).
+    if (chunk.reasoning !== undefined) {
+      if (textBlockIndex !== null) {
+        controller.enqueue(contentBlockStopBytes(textBlockIndex));
+        textBlockIndex = null;
       }
-
-      if (chunk.usage) {
-        usage.inputTokens = chunk.usage.inputTokens;
-        usage.outputTokens = chunk.usage.outputTokens;
-      }
-
-      // Thinking / reasoning block — opened by `reasoning` chunks (which may
-      // carry an empty string to signal a block start).
-      if (chunk.reasoning !== undefined && !finishSent) {
-        if (textBlockIndex !== null) {
-          controller.enqueue(contentBlockStopBytes(textBlockIndex));
-          textBlockIndex = null;
-        }
-        if (thinkingBlockIndex === null) {
-          thinkingBlockIndex = nextBlockIndex++;
-          controller.enqueue(
-            contentBlockStartBytes(thinkingBlockIndex, {
-              type: "thinking",
-              thinking: "",
-            }),
-          );
-        }
-        if (chunk.reasoning !== "") {
-          controller.enqueue(
-            contentBlockDeltaBytes(thinkingBlockIndex, {
-              type: "thinking_delta",
-              thinking: chunk.reasoning,
-            }),
-          );
-        }
-      }
-
-      // Text content.
-      if (chunk.delta && !finishSent) {
-        if (thinkingBlockIndex !== null) {
-          controller.enqueue(contentBlockStopBytes(thinkingBlockIndex));
-          thinkingBlockIndex = null;
-        }
-        if (textBlockIndex === null) {
-          textBlockIndex = nextBlockIndex++;
-          controller.enqueue(
-            contentBlockStartBytes(textBlockIndex, { type: "text", text: "" }),
-          );
-        }
+      if (thinkingBlockIndex === null) {
+        thinkingBlockIndex = nextBlockIndex++;
         controller.enqueue(
-          contentBlockDeltaBytes(textBlockIndex, {
-            type: "text_delta",
-            text: chunk.delta,
+          contentBlockStartBytes(thinkingBlockIndex, {
+            type: "thinking",
+            thinking: "",
           }),
         );
       }
-
-      // Tool call start.
-      if (chunk.toolCallStart && !finishSent) {
-        if (thinkingBlockIndex !== null) {
-          controller.enqueue(contentBlockStopBytes(thinkingBlockIndex));
-          thinkingBlockIndex = null;
-        }
-        if (textBlockIndex !== null) {
-          controller.enqueue(contentBlockStopBytes(textBlockIndex));
-          textBlockIndex = null;
-        }
-        const { toolCallId, toolName } = chunk.toolCallStart;
-        if (!toolBlockIndexByCallId.has(toolCallId)) {
-          const blockIndex = nextBlockIndex++;
-          toolBlockIndexByCallId.set(toolCallId, blockIndex);
-          controller.enqueue(
-            contentBlockStartBytes(blockIndex, {
-              type: "tool_use",
-              id: toolCallId,
-              name: toolName,
-              input: {},
-            }),
-          );
-        }
+      if (chunk.reasoning !== "") {
+        controller.enqueue(
+          contentBlockDeltaBytes(thinkingBlockIndex, {
+            type: "thinking_delta",
+            thinking: chunk.reasoning,
+          }),
+        );
       }
+    }
 
-      // Tool call argument fragments.
-      if (chunk.toolCallDelta && !finishSent) {
-        const { toolCallId, arguments: args } = chunk.toolCallDelta;
-        const blockIndex = toolBlockIndexByCallId.get(toolCallId);
-        if (blockIndex !== undefined && args) {
-          controller.enqueue(
-            contentBlockDeltaBytes(blockIndex, {
-              type: "input_json_delta",
-              partial_json: args,
-            }),
-          );
-        }
+    // Text content.
+    if (chunk.delta) {
+      if (thinkingBlockIndex !== null) {
+        controller.enqueue(contentBlockStopBytes(thinkingBlockIndex));
+        thinkingBlockIndex = null;
       }
-
-      if (chunk.finishReason && !finishSent) {
-        finish(controller, STOP_REASON_MAP[chunk.finishReason] ?? "end_turn");
+      if (textBlockIndex === null) {
+        textBlockIndex = nextBlockIndex++;
+        controller.enqueue(
+          contentBlockStartBytes(textBlockIndex, { type: "text", text: "" }),
+        );
       }
-    },
+      controller.enqueue(
+        contentBlockDeltaBytes(textBlockIndex, {
+          type: "text_delta",
+          text: chunk.delta,
+        }),
+      );
+    }
 
-    flush(controller) {
-      if (!finishSent) {
-        if (!messageStartSent) {
-          controller.enqueue(messageStartBytes(options.model, messageId));
-          messageStartSent = true;
-        }
-        finish(controller, "end_turn");
+    // Tool call start.
+    if (chunk.toolCallStart) {
+      if (thinkingBlockIndex !== null) {
+        controller.enqueue(contentBlockStopBytes(thinkingBlockIndex));
+        thinkingBlockIndex = null;
       }
-    },
-  });
+      if (textBlockIndex !== null) {
+        controller.enqueue(contentBlockStopBytes(textBlockIndex));
+        textBlockIndex = null;
+      }
+      const { toolCallId, toolName } = chunk.toolCallStart;
+      if (!toolBlockIndexByCallId.has(toolCallId)) {
+        const blockIndex = nextBlockIndex++;
+        toolBlockIndexByCallId.set(toolCallId, blockIndex);
+        controller.enqueue(
+          contentBlockStartBytes(blockIndex, {
+            type: "tool_use",
+            id: toolCallId,
+            name: toolName,
+            input: {},
+          }),
+        );
+      }
+    }
 
-  const piped = source.pipeThrough(sseTransform);
-  const reader = piped.getReader();
+    // Tool call argument fragments.
+    if (chunk.toolCallDelta) {
+      const { toolCallId, arguments: args } = chunk.toolCallDelta;
+      const blockIndex = toolBlockIndexByCallId.get(toolCallId);
+      if (blockIndex !== undefined && args) {
+        controller.enqueue(
+          contentBlockDeltaBytes(blockIndex, {
+            type: "input_json_delta",
+            partial_json: args,
+          }),
+        );
+      }
+    }
+
+    if (chunk.finishReason) {
+      stopReason = ANTHROPIC_STOP_REASON[chunk.finishReason];
+      stopOpenBlocks(controller);
+    }
+  }
+
+  const reader = source.getReader();
   let closed = false;
 
-  function settle(controller: ReadableStreamDefaultController<Uint8Array>) {
+  function settle(
+    controller: ReadableStreamDefaultController<Uint8Array>,
+    error?: unknown,
+  ) {
     if (closed) return;
     closed = true;
     controller.close();
-    onComplete?.(usage);
+    onComplete?.(usage, error);
   }
 
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
-      try {
-        const { done, value } = await reader.read();
+      let emitted = false;
+      const sink: FrameSink = {
+        enqueue(bytes) {
+          emitted = true;
+          controller.enqueue(bytes);
+        },
+      };
 
-        if (done) {
+      try {
+        // Frames go straight to the client's stream. In a pipe, a failing
+        // source would discard the ones still queued. Not every chunk yields a
+        // frame, and pull() is not called again after one that enqueued none.
+        while (!emitted) {
+          const { done, value } = await reader.read();
+          if (closed) return;
+          if (done) {
+            finish(controller);
+            settle(controller);
+            return;
+          }
+          encode(value, sink);
+        }
+      } catch (err) {
+        if (closed) return;
+        // A connection dropped after the finish reason loses at most the usage;
+        // the answer itself is complete.
+        if (stopReason !== null) {
+          finish(controller);
           settle(controller);
           return;
         }
-
-        controller.enqueue(value);
-      } catch (err) {
-        const message = err instanceof Error ? err.message : "Stream error";
-        if (!closed) {
-          // Keep the sequence well-formed even when the upstream dies before
-          // its first chunk: message_start must precede any error frame.
-          if (!messageStartSent) {
-            controller.enqueue(messageStartBytes(options.model, messageId));
-            messageStartSent = true;
-          }
-          controller.enqueue(
-            frame("error", {
-              type: "error",
-              error: { type: "api_error", message },
-            }),
-          );
-          // Some clients ignore `error` events and only close on
-          // message_stop; send it so the stream always terminates.
-          finish(controller, "end_turn");
-          settle(controller);
+        // Keep the sequence well-formed even when the upstream dies before
+        // its first chunk: message_start must precede any error frame.
+        if (!messageStartSent) {
+          controller.enqueue(messageStartBytes(options.model, messageId));
+          messageStartSent = true;
         }
+        const message = err instanceof Error ? err.message : "Stream error";
+        controller.enqueue(
+          frame("error", {
+            type: "error",
+            error: { type: "api_error", message },
+          }),
+        );
+        // Some clients ignore `error` events and only close on
+        // message_stop; send it so the stream always terminates.
+        finish(controller);
+        settle(controller, err);
       }
     },
 
     cancel(reason) {
+      if (closed) return;
       closed = true;
       reader.cancel(reason).catch(() => {});
       onComplete?.(usage);

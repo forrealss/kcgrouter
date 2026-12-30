@@ -25,8 +25,6 @@ export interface CLIToolRoleSlot {
   envKey: string;
   /** Display label shown in the form. */
   label: string;
-  /** Fallback model id when the user leaves the slot empty. */
-  defaultValue?: string;
 }
 
 /** Per-tool UI hints so the generic form adapts to each tool. */
@@ -110,6 +108,104 @@ export function writeJson(
   const dir = dirname(filePath);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
   writeFileSync(filePath, `${JSON.stringify(data, null, 2)}\n`);
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** Whether text is a complete JSONC object, i.e. readJsonc loses nothing. */
+export function isJsoncObject(text: string): boolean {
+  const errors: jsonc.ParseError[] = [];
+  const parsed = jsonc.parse(text, errors, { allowTrailingComma: true });
+  return errors.length === 0 && isPlainObject(parsed);
+}
+
+/** Remove a property and its comma. jsonc.modify also takes nearby comments. */
+function removeProperty(text: string, path: string[]): string {
+  const root = jsonc.parseTree(text, [], { allowTrailingComma: true });
+  const property = root && jsonc.findNodeAtLocation(root, path)?.parent;
+  if (!property) return text;
+
+  /** Offset of the comma that follows `offset`, past any comments. */
+  const commaAfter = (offset: number): number | null => {
+    const scanner = jsonc.createScanner(text, true);
+    scanner.setPosition(offset);
+    return scanner.scan() === jsonc.SyntaxKind.CommaToken
+      ? scanner.getTokenOffset()
+      : null;
+  };
+
+  let start = property.offset;
+  let end = start + property.length;
+  const edits: jsonc.Edit[] = [];
+
+  const siblings = property.parent?.children ?? [];
+  const previous = siblings[siblings.indexOf(property) - 1];
+  const comma =
+    commaAfter(end) ??
+    (previous ? commaAfter(previous.offset + previous.length) : null);
+  if (comma !== null && comma >= end && !text.slice(end, comma).trim()) {
+    end = comma + 1;
+  } else if (comma !== null) {
+    edits.push({ offset: comma, length: 1, content: "" });
+  }
+
+  // Take the whole line when nothing else is on it.
+  const lineStart = text.lastIndexOf("\n", start - 1) + 1;
+  const lineEnd = /^[ \t]*\r?\n/.exec(text.slice(end))?.[0];
+  if (lineEnd && !text.slice(lineStart, start).trim()) {
+    start = lineStart;
+    end += lineEnd.length;
+  }
+
+  edits.push({ offset: start, length: end - start, content: "" });
+  return jsonc.applyEdits(text, edits);
+}
+
+/** Apply only the differences between two objects, as text edits. */
+function editJsonc(
+  text: string,
+  before: Record<string, unknown>,
+  after: Record<string, unknown>,
+  path: string[] = [],
+): string {
+  let result = text;
+  for (const key of new Set([...Object.keys(before), ...Object.keys(after)])) {
+    const [from, to] = [before[key], after[key]];
+    if (Bun.deepEquals(from, to)) continue;
+    if (isPlainObject(from) && isPlainObject(to)) {
+      result = editJsonc(result, from, to, [...path, key]);
+      continue;
+    }
+    if (to === undefined) {
+      result = removeProperty(result, [...path, key]);
+      continue;
+    }
+    const edits = jsonc.modify(result, [...path, key], to, {
+      formattingOptions: { insertSpaces: true, tabSize: 2 },
+    });
+    result = jsonc.applyEdits(result, edits);
+  }
+  return result;
+}
+
+/** Like writeJson, but keeps the comments of an existing file. */
+export function writeJsonc(
+  filePath: string,
+  data: Record<string, unknown>,
+): void {
+  const raw = readJsoncRaw(filePath);
+  if (raw?.trim()) {
+    const edited = editJsonc(raw, readJsonc(filePath), data);
+    // Text edits around a trailing comma can go wrong. Losing the comments is
+    // better than writing a file the tool cannot read.
+    if (isJsoncObject(edited) && Bun.deepEquals(jsonc.parse(edited), data)) {
+      writeFileSync(filePath, edited);
+      return;
+    }
+  }
+  writeJson(filePath, data);
 }
 
 const WINDOWS_EXECUTABLE_EXTS = [".exe", ".cmd", ".bat", ".com", ""];

@@ -120,7 +120,8 @@ export function ProviderDetailModels({
   const canFetchModels =
     provider.transport === "openai" ||
     provider.transport === "mimo" ||
-    provider.transport === "qoder";
+    provider.transport === "qoder" ||
+    provider.transport === "command-code";
   const hasConnection = accounts.length > 0;
 
   /**

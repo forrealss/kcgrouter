@@ -5,6 +5,7 @@ import type { CanonicalRequest } from "../../types";
 import { QODER_CHAT_URL_ENCODED, QODER_MODEL_LIST_URL } from "../constants";
 import { buildCosyHeaders } from "../cosy";
 import { qoderEncodeBody } from "../encoding";
+import { qoderModels } from "../models";
 import { buildQoderRequestBody, normalizeMessages } from "../payload";
 
 describe("qoderEncodeBody", () => {
@@ -163,6 +164,24 @@ describe("buildCosyHeaders", () => {
     );
   });
 
+  test("signatureBody changes the signature, not the body headers", () => {
+    const body = Buffer.from("multipart", "utf8");
+    const headers = buildCosyHeaders(body, QODER_MODEL_LIST_URL, creds, "9");
+    const [, payload, signature] = (headers.Authorization ?? "").split(".");
+    const signed = [
+      payload,
+      headers["Cosy-Key"],
+      headers["Cosy-Date"],
+      "9",
+      headers["Cosy-Sigpath"],
+    ].join("\n");
+    expect(signature).toBe(createHash("md5").update(signed).digest("hex"));
+    expect(headers["Cosy-Bodyhash"]).toBe(
+      createHash("md5").update(body).digest("hex"),
+    );
+    expect(headers["Cosy-Bodylength"]).toBe("9");
+  });
+
   test("throws when userId is missing", () => {
     expect(() =>
       buildCosyHeaders(Buffer.alloc(0), QODER_MODEL_LIST_URL, {
@@ -234,6 +253,15 @@ describe("normalizeMessages", () => {
     expect((result.messages[0] as { content: string }).content).toBe(
       "part1\npart2",
     );
+  });
+
+  test("keeps text and images as an array", () => {
+    const content = [
+      { type: "text", text: "what is this" },
+      { type: "image_url", image_url: { url: "https://x.test/a.png" } },
+    ];
+    const result = normalizeMessages([{ role: "user", content }]);
+    expect(result.messages).toEqual([{ role: "user", content }]);
   });
 
   test("joins multiple system messages with a blank line", () => {
@@ -350,5 +378,136 @@ describe("buildQoderRequestBody", () => {
     );
     expect(Array.isArray(plan.payload.tools)).toBe(true);
     expect((plan.payload.tools as unknown[]).length).toBe(1);
+  });
+
+  test("keeps parallel tool results", () => {
+    const { payload } = buildQoderRequestBody(
+      makeRequest({
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "tool_result", toolCallId: "a", content: "1" },
+              { type: "tool_result", toolCallId: "b", content: "2" },
+              { type: "text", text: "go" },
+            ],
+          },
+        ],
+      }),
+      "ultimate",
+      modelConfig,
+      "u1",
+    );
+    expect(payload.messages).toEqual([
+      { role: "tool", tool_call_id: "a", content: "1" },
+      { role: "tool", tool_call_id: "b", content: "2" },
+      { role: "user", content: "go" },
+    ]);
+  });
+
+  test("a different image gives a different record id", () => {
+    const build = (image: string) =>
+      buildQoderRequestBody(
+        makeRequest({
+          messages: [
+            {
+              role: "user",
+              content: [
+                { type: "text", text: "look" },
+                { type: "image", image },
+              ],
+            },
+          ],
+        }),
+        "ultimate",
+        modelConfig,
+        "u1",
+      ).payload;
+    const a = build("https://x.test/a.png");
+    expect(a.chat_record_id).not.toBe(
+      build("https://x.test/b.png").chat_record_id,
+    );
+    expect((a.chat_context as { text: string }).text).toBe("look");
+  });
+
+  describe("context size", () => {
+    const sizes = [
+      { token_count: 200_000, is_default: true },
+      { token_count: 1_000_000 },
+      { token_count: 400_000 },
+    ];
+    const tiered = {
+      ...modelConfig,
+      max_input_tokens: 180_000,
+      context_config: sizes,
+    };
+    const build = (text: string, config = tiered as typeof modelConfig) =>
+      buildQoderRequestBody(
+        makeRequest({
+          messages: [{ role: "user", content: [{ type: "text", text }] }],
+        }),
+        "ultimate",
+        config,
+        "u1",
+      ).payload as {
+        parameters: { context_length?: number };
+        model_config: { max_input_tokens?: number };
+        chat_context: {
+          extra: { ideModelConfigOverride?: { max_input_tokens: number } };
+        };
+      };
+
+    test("a prompt that fits leaves the payload alone", () => {
+      const payload = build("hi");
+      expect(payload.parameters).not.toHaveProperty("context_length");
+      expect(payload.model_config).toEqual(tiered);
+      expect(payload.chat_context.extra).not.toHaveProperty(
+        "ideModelConfigOverride",
+      );
+    });
+
+    test.each([
+      ["the smallest that fits", "x".repeat(1_000_000), 400_000],
+      ["CJK at one token each", "\u6f22".repeat(200_000), 400_000],
+      ["the largest when none fits", "x".repeat(8_000_000), 1_000_000],
+    ])("picks %s", (_name, text, expected) => {
+      for (const context_config of [sizes, Object.assign({}, sizes)]) {
+        const config = { ...tiered, context_config };
+        const payload = build(text, config);
+        expect(payload.parameters.context_length).toBe(expected);
+        expect(payload.model_config.max_input_tokens).toBe(expected);
+        expect(
+          payload.chat_context.extra.ideModelConfigOverride?.max_input_tokens,
+        ).toBe(expected);
+        // The config object is the cached one.
+        expect(config.max_input_tokens).toBe(180_000);
+      }
+    });
+
+    test("a model without sizes is left alone", () => {
+      const payload = build("x".repeat(1_000_000), modelConfig);
+      expect(payload.parameters.context_length).toBeUndefined();
+      expect(payload.model_config).toEqual({ ...modelConfig } as object);
+    });
+  });
+});
+
+describe("qoderModels", () => {
+  test("has the current keys only", () => {
+    const ids = qoderModels.map((m) => m.id);
+    expect(ids).toHaveLength(18);
+    expect(ids).toEqual(
+      expect.arrayContaining([
+        "lite",
+        "gmodel",
+        "gfmodel",
+        "qmodel_38max",
+        "qfmodel",
+        "smodel",
+        "cmodel",
+      ]),
+    );
+    expect(ids).not.toContain("gm51model");
+    expect(ids).not.toContain("qmodel_preview");
   });
 });

@@ -1,4 +1,8 @@
-import type { CanonicalStreamChunk } from "../providers/types";
+import type { CanonicalStreamChunk, CanonicalUsage } from "../providers/types";
+import {
+  OPENAI_FINISH_REASON,
+  toOpenAIUsage,
+} from "./format-translator.service";
 
 /**
  * Serializes canonical stream chunks into OpenAI-compatible SSE bytes.
@@ -23,17 +27,9 @@ export const OPENAI_SSE_HEADERS: Record<string, string> = {
   "X-Accel-Buffering": "no",
 };
 
-const FINISH_REASON_MAP: Record<
-  NonNullable<CanonicalStreamChunk["finishReason"]>,
-  string
-> = {
-  stop: "stop",
-  length: "length",
-  tool_call: "tool_calls",
-  // OpenAI has no "error" finish reason; clients expect one of the known
-  // values, so fall back to "stop".
-  error: "stop",
-};
+export interface FrameSink {
+  enqueue(bytes: Uint8Array): void;
+}
 
 interface ChunkDelta {
   role?: "assistant";
@@ -112,7 +108,7 @@ export function finishChunkBytes(
   meta: OpenAIChunkMeta,
   finishReason: NonNullable<CanonicalStreamChunk["finishReason"]>,
 ): Uint8Array {
-  return frame(buildChunk(meta, {}, FINISH_REASON_MAP[finishReason] ?? "stop"));
+  return frame(buildChunk(meta, {}, OPENAI_FINISH_REASON[finishReason]));
 }
 
 /**
@@ -122,7 +118,7 @@ export function finishChunkBytes(
  */
 export function usageChunkBytes(
   meta: OpenAIChunkMeta,
-  usage: { inputTokens: number; outputTokens: number },
+  usage: CanonicalUsage,
 ): Uint8Array {
   return frame(
     JSON.stringify({
@@ -131,11 +127,7 @@ export function usageChunkBytes(
       created: meta.created,
       model: meta.model,
       choices: [],
-      usage: {
-        prompt_tokens: usage.inputTokens,
-        completion_tokens: usage.outputTokens,
-        total_tokens: usage.inputTokens + usage.outputTokens,
-      },
+      usage: toOpenAIUsage(usage),
     }),
   );
 }
@@ -163,119 +155,127 @@ export interface EncodeOptions {
  * role-first / [DONE]-last contract even when the source stream is empty or
  * fails midway.
  *
+ * `onComplete` runs exactly once. It receives an error when the source failed
+ * before finishing; a client disconnect is reported without one.
+ *
  * When `collectedChunks` is provided, each chunk is pushed into it for
  * post-stream usage recording — avoids an extra collecting-reader wrapper.
  */
 export function encodeOpenAIStream(
   source: ReadableStream<CanonicalStreamChunk>,
   options: EncodeOptions,
-  onComplete?: (usage: { inputTokens: number; outputTokens: number }) => void,
+  onComplete?: (usage: CanonicalUsage, error?: unknown) => void,
   collectedChunks?: CanonicalStreamChunk[],
 ): ReadableStream<Uint8Array> {
   const meta = newChunkMeta(options.model);
 
   let roleSent = false;
   let finishSent = false;
-  const usage = { inputTokens: 0, outputTokens: 0 };
+  const usage: CanonicalUsage = { inputTokens: 0, outputTokens: 0 };
   let toolIndex = 0;
   const toolIndexById = new Map<string, number>();
+  /** Started tool calls that have not received any argument text yet. */
+  const emptyToolIds = new Set<string>();
 
-  const sseTransform = new TransformStream<CanonicalStreamChunk, Uint8Array>({
-    transform(chunk, controller) {
-      collectedChunks?.push(chunk);
+  const toolArgumentsBytes = (index: number, args: string) =>
+    frame(
+      buildToolChunk(meta, {
+        tool_calls: [{ index, function: { arguments: args } }],
+      }),
+    );
+
+  /** Emits the finish chunk; a call without input still needs valid JSON. */
+  function finish(
+    controller: FrameSink,
+    reason: NonNullable<CanonicalStreamChunk["finishReason"]>,
+  ) {
+    for (const id of emptyToolIds) {
+      const index = toolIndexById.get(id);
+      if (index != null) controller.enqueue(toolArgumentsBytes(index, "{}"));
+    }
+    emptyToolIds.clear();
+    controller.enqueue(finishChunkBytes(meta, reason));
+    finishSent = true;
+  }
+
+  function encode(chunk: CanonicalStreamChunk, controller: FrameSink) {
+    collectedChunks?.push(chunk);
+    if (!roleSent) {
+      controller.enqueue(roleChunkBytes(meta));
+      roleSent = true;
+    }
+
+    if (chunk.usage) Object.assign(usage, chunk.usage);
+
+    if (chunk.toolCallStart) {
+      const { toolCallId, toolName } = chunk.toolCallStart;
+      let idx = toolIndexById.get(toolCallId);
+      if (idx == null) {
+        idx = toolIndex++;
+        toolIndexById.set(toolCallId, idx);
+        emptyToolIds.add(toolCallId);
+      }
+      controller.enqueue(
+        frame(
+          buildToolChunk(meta, {
+            tool_calls: [
+              {
+                index: idx,
+                id: toolCallId,
+                type: "function",
+                function: { name: toolName, arguments: "" },
+              },
+            ],
+          }),
+        ),
+      );
+    }
+
+    if (chunk.toolCallDelta) {
+      const { toolCallId, arguments: args } = chunk.toolCallDelta;
+      const idx = toolIndexById.get(toolCallId);
+      if (idx != null && args) {
+        emptyToolIds.delete(toolCallId);
+        controller.enqueue(toolArgumentsBytes(idx, args));
+      }
+    }
+
+    if (chunk.delta) {
+      controller.enqueue(contentChunkBytes(meta, chunk.delta));
+    }
+
+    if (chunk.reasoning) {
+      const delta: Record<string, unknown> = {};
       if (!roleSent) {
-        controller.enqueue(roleChunkBytes(meta));
+        delta.role = "assistant";
         roleSent = true;
       }
+      delta.reasoning_content = chunk.reasoning;
+      controller.enqueue(
+        frame(
+          JSON.stringify({
+            id: meta.id,
+            object: "chat.completion.chunk",
+            created: meta.created,
+            model: meta.model,
+            choices: [{ index: 0, delta, finish_reason: null }],
+          }),
+        ),
+      );
+    }
 
-      if (chunk.usage) {
-        usage.inputTokens = chunk.usage.inputTokens;
-        usage.outputTokens = chunk.usage.outputTokens;
-      }
+    if (chunk.finishReason && !finishSent) {
+      finish(controller, chunk.finishReason);
+    }
+  }
 
-      if (chunk.toolCallStart) {
-        const { toolCallId, toolName } = chunk.toolCallStart;
-        let idx = toolIndexById.get(toolCallId);
-        if (idx == null) {
-          idx = toolIndex++;
-          toolIndexById.set(toolCallId, idx);
-        }
-        controller.enqueue(
-          frame(
-            buildToolChunk(meta, {
-              tool_calls: [
-                {
-                  index: idx,
-                  id: toolCallId,
-                  type: "function",
-                  function: { name: toolName, arguments: "" },
-                },
-              ],
-            }),
-          ),
-        );
-      }
-
-      if (chunk.toolCallDelta) {
-        const { toolCallId, arguments: args } = chunk.toolCallDelta;
-        const idx = toolIndexById.get(toolCallId);
-        if (idx != null && args) {
-          controller.enqueue(
-            frame(
-              buildToolChunk(meta, {
-                tool_calls: [{ index: idx, function: { arguments: args } }],
-              }),
-            ),
-          );
-        }
-      }
-
-      if (chunk.delta) {
-        controller.enqueue(contentChunkBytes(meta, chunk.delta));
-      }
-
-      if (chunk.reasoning) {
-        const delta: Record<string, unknown> = {};
-        if (!roleSent) {
-          delta.role = "assistant";
-          roleSent = true;
-        }
-        delta.reasoning_content = chunk.reasoning;
-        controller.enqueue(
-          frame(
-            JSON.stringify({
-              id: meta.id,
-              object: "chat.completion.chunk",
-              created: meta.created,
-              model: meta.model,
-              choices: [{ index: 0, delta, finish_reason: null }],
-            }),
-          ),
-        );
-      }
-
-      if (chunk.finishReason && !finishSent) {
-        controller.enqueue(finishChunkBytes(meta, chunk.finishReason));
-        finishSent = true;
-      }
-    },
-
-    flush(controller) {
-      if (!finishSent) {
-        if (!roleSent) {
-          controller.enqueue(roleChunkBytes(meta));
-          roleSent = true;
-        }
-        controller.enqueue(finishChunkBytes(meta, "stop"));
-      }
-    },
-  });
-
-  const piped = source.pipeThrough(sseTransform);
-  const reader = piped.getReader();
+  const reader = source.getReader();
   let closed = false;
 
-  function settle(controller: ReadableStreamDefaultController<Uint8Array>) {
+  function settle(
+    controller: ReadableStreamDefaultController<Uint8Array>,
+    error?: unknown,
+  ) {
     if (closed) return;
     closed = true;
     if (options.includeUsage) {
@@ -283,30 +283,52 @@ export function encodeOpenAIStream(
     }
     controller.enqueue(doneBytes());
     controller.close();
-    onComplete?.(usage);
+    onComplete?.(usage, error);
   }
 
   return new ReadableStream<Uint8Array>({
     async pull(controller) {
-      try {
-        const { done, value } = await reader.read();
+      let emitted = false;
+      const sink: FrameSink = {
+        enqueue(bytes) {
+          emitted = true;
+          controller.enqueue(bytes);
+        },
+      };
 
-        if (done) {
+      try {
+        // Frames go straight to the client's stream. In a pipe, a failing
+        // source would discard the ones still queued. Not every chunk yields a
+        // frame, and pull() is not called again after one that enqueued none.
+        while (!emitted) {
+          const { done, value } = await reader.read();
+          if (closed) return;
+          if (done) {
+            if (!finishSent) {
+              if (!roleSent) controller.enqueue(roleChunkBytes(meta));
+              finish(controller, "stop");
+            }
+            settle(controller);
+            return;
+          }
+          encode(value, sink);
+        }
+      } catch (err) {
+        if (closed) return;
+        // A connection dropped after the finish reason loses at most the usage;
+        // the answer itself is complete.
+        if (finishSent) {
           settle(controller);
           return;
         }
-
-        controller.enqueue(value);
-      } catch (err) {
         const message = err instanceof Error ? err.message : "Stream error";
-        if (!closed) {
-          controller.enqueue(errorChunkBytes(message));
-          settle(controller);
-        }
+        controller.enqueue(errorChunkBytes(message));
+        settle(controller, err);
       }
     },
 
     cancel(reason) {
+      if (closed) return;
       closed = true;
       reader.cancel(reason).catch(() => {});
       onComplete?.(usage);

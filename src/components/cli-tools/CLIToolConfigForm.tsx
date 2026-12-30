@@ -417,7 +417,7 @@ export function CLIToolConfigForm({
         <SectionCard
           icon={SparklesIcon}
           title="Model roles"
-          description="This client asks for a model by role. Leave a role empty to use its built-in default."
+          description="This client asks for a model by role. An empty role sends the client's own model id, which only works if a combo has that exact name."
         >
           <div className="grid gap-4 md:grid-cols-2">
             {roleSlots.map((slot) => (
@@ -433,11 +433,7 @@ export function CLIToolConfigForm({
                     value={roleSlotValues[slot.envKey] ?? ""}
                     onValueChange={(value) => handleRoleSlotChange(slot, value)}
                     disabled={isSaving}
-                    placeholder={
-                      slot.defaultValue
-                        ? `Default: ${slot.defaultValue}`
-                        : "Select model"
-                    }
+                    placeholder="Select model"
                     searchPlaceholder="Search models..."
                     dialogTitle={`Model for ${slot.label}`}
                     noResultsLabel="No models found"

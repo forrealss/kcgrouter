@@ -65,7 +65,7 @@ const transportShortLabel: Partial<Record<ProviderTransport, string>> = {
 /** Suggested base URL per transport, filled in when the field is untouched. */
 const transportDefaults: Record<string, string> = {
   openai: "https://api.openai.com/v1",
-  anthropic: "https://api.anthropic.com/v1",
+  anthropic: "https://api.anthropic.com",
 };
 
 const PREFIX_PATTERN = /^[a-z0-9][a-z0-9.-]*$/;

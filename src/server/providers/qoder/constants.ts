@@ -33,6 +33,7 @@ export const QODER_CHAT_SIG_PATH =
 export const QODER_CHAT_URL = `${QODER_CHAT_BASE}/algo${QODER_CHAT_SIG_PATH}?FetchKeys=llm_model_result&AgentId=agent_common`;
 export const QODER_CHAT_URL_ENCODED = `${QODER_CHAT_URL}&Encode=1`;
 export const QODER_MODEL_LIST_URL = `${QODER_CHAT_BASE}/algo/api/v2/model/list`;
+export const QODER_IMAGE_UPLOAD_PATH = "/algo/api/v2/image/upload";
 
 // COSY header constants. These are not arbitrary — the upstream signature
 // validation matches them against the values used at signing time.
@@ -42,27 +43,6 @@ export const QODER_DATA_POLICY = "disagree";
 export const QODER_LOGIN_VERSION = "v2";
 export const QODER_MACHINE_OS = "x86_64_windows";
 export const QODER_MACHINE_TYPE = "5";
-
-// Canonical model identifiers. Identity map — keep as a map so callers can
-// cheaply test "is this a known qoder model?" before sending the request.
-export const QODER_MODEL_MAP: Record<string, string> = {
-  // Tier models
-  auto: "auto",
-  ultimate: "ultimate",
-  performance: "performance",
-  efficient: "efficient",
-  lite: "lite",
-  // Frontier models
-  qmodel: "qmodel",
-  qmodel_latest: "qmodel_latest",
-  qmodel_preview: "qmodel_preview",
-  dmodel: "dmodel",
-  dfmodel: "dfmodel",
-  gm51model: "gm51model",
-  kmodel: "kmodel",
-  kmodel_latest: "kmodel_latest",
-  mmodel: "mmodel",
-};
 
 // RSA public key for COSY encryption (extracted from Qoder IDE v0.9).
 // Matches the CLIProxyAPIPlus branch and live qodercli traffic.

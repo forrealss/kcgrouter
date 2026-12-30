@@ -297,6 +297,7 @@ export function QuotaPage() {
                   account={account}
                   providerQuotas={usage?.quotas}
                   plan={usage?.plan}
+                  message={usage?.message}
                   isLoadingRemote={isLoadingUsage && providerUsage === null}
                 />
               );

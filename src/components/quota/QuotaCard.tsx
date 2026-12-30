@@ -20,6 +20,8 @@ interface QuotaCardProps {
   account: QuotaAccount;
   providerQuotas?: ProviderQuotaItem[];
   plan?: string;
+  /** Why the provider returned no quota rows. */
+  message?: string;
   /** Remote quota fetch still in flight for this account. */
   isLoadingRemote?: boolean;
 }
@@ -246,6 +248,7 @@ export function QuotaCard({
   account,
   providerQuotas,
   plan,
+  message,
   isLoadingRemote = false,
 }: QuotaCardProps) {
   const { quotaState } = account;
@@ -360,9 +363,10 @@ export function QuotaCard({
             </div>
           ) : (
             <p className="rounded-md border border-dashed bg-muted/15 px-3 py-2.5 text-xs text-muted-foreground">
-              {account.status === "active"
-                ? "This provider returned no quota data."
-                : "Quota is only fetched for active connections."}
+              {message ??
+                (account.status === "active"
+                  ? "This provider returned no quota data."
+                  : "Quota is only fetched for active connections.")}
             </p>
           )}
         </section>

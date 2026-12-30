@@ -4,7 +4,7 @@
 
 export interface KiroToolResult {
   toolUseId: string;
-  status: string;
+  status: "success" | "error";
   content: Array<{ text: string }>;
 }
 
@@ -21,22 +21,26 @@ export interface KiroImage {
   source: { bytes: string };
 }
 
+export interface KiroUserTurn {
+  content: string;
+  modelId: string;
+  origin: string;
+  images?: KiroImage[];
+  userInputMessageContext?: KiroMessageContext;
+}
+
+export interface KiroAssistantTurn {
+  content: string;
+  toolUses?: Array<{
+    toolUseId: string;
+    name: string;
+    input: Record<string, unknown>;
+  }>;
+}
+
 export interface KiroMessage {
-  userInputMessage?: {
-    content: string;
-    modelId: string;
-    origin: string;
-    images?: KiroImage[];
-    userInputMessageContext?: KiroMessageContext;
-  };
-  assistantResponseMessage?: {
-    content: string;
-    toolUses?: Array<{
-      toolUseId: string;
-      name: string;
-      input: unknown;
-    }>;
-  };
+  userInputMessage?: KiroUserTurn;
+  assistantResponseMessage?: KiroAssistantTurn;
 }
 
 // --- Constants ---
@@ -46,6 +50,9 @@ export const KIRO_DEBUG = process.env.KIRO_DEBUG === "1";
 
 /** Max tool-name length Kiro accepts before it rejects the request. */
 export const MAX_TOOL_NAME_LENGTH = 64;
+
+/** Kiro answers 400 to tool descriptions much longer than this. */
+export const MAX_TOOL_DESCRIPTION_LENGTH = 10_000;
 
 /**
  * JSON-Schema keywords Kiro/CodeWhisperer rejects anywhere in a tool schema.
@@ -70,6 +77,3 @@ export const SCHEMA_STRIP_KEYS = new Set([
   "contentEncoding",
   "contentMediaType",
 ]);
-
-export const KIRO_URL =
-  "https://codewhisperer.us-east-1.amazonaws.com/generateAssistantResponse";

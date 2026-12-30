@@ -129,6 +129,13 @@ fetchWithRetry(url, init, {
 `opts.timeoutMs` mengatur budget per-attempt untuk menerima header respons
 (default 60 detik, sama dengan timeout adapter sebelumnya).
 
+Completion non-streaming memakai `LONG_REQUEST_TIMEOUT_MS` (10 menit), karena
+upstream baru mengirim header setelah jawabannya selesai dibuat. Di atas 300 detik
+timeout bawaan `fetch` milik Bun ikut dimatikan; sebagai gantinya, body yang diam
+selama 300 detik digagalkan oleh `fetchWithRetry` sendiri. Request dengan budget di atas
+60 detik **tidak diulang** saat timeout: pekerjaannya sudah ditagih upstream, jadi
+mengulang hanya menggandakan biaya. Error jaringan biasa tetap memakai rule 502.
+
 ### 2.5 Konfigurasi per provider dari UI
 
 Sejak migration 017, setiap provider menyimpan polanya sendiri di kolom
@@ -165,15 +172,23 @@ setiap `Response` yang dikembalikan (WeakMap, bukan properti enumerable):
 
 ### 2.7 Di mana dipakai
 
-Semua 7 adapter (openai, anthropic, gemini, kiro, mimo, qoder, command-code)
-dan `fetchJson` di `helpers.ts` melewati `fetchWithRetry`. Retry terjadi di
+Semua 8 adapter (openai, anthropic, gemini, kiro, mimo, qoder, command-code,
+antigravity) dan `fetchJson` di `helpers.ts` melewati `fetchWithRetry`. Retry terjadi di
 level fetch — **sebelum stream mulai** — jadi aman untuk jalur streaming
 (stream tidak pernah di-retry separuh jalan; yang di-retry hanyalah pembukaan
 koneksi).
 
-Catatan: qoder COSY menandatangani request per-request (AES key + requestId +
-timestamp), tapi karena retry mengirim ulang **byte yang sama persis**, signature
-tetap valid.
+Catatan Qoder:
+
+- Server menolak signature COSY yang dipakai ulang, jadi tiap attempt ditandatangani
+  baru. Header-nya berupa getter yang dibaca `fetchWithRetry` di setiap attempt;
+  jangan pindahkan pembacaan `init.headers` ke luar loop.
+- Model yang sedang antre (kode `10605`) ditunggu lalu dikirim ulang, total paling
+  lama 60 detik, jadi `sendStream` bisa lebih lambat kembali. Kalau tetap antre,
+  hasilnya 503 kind `request`: antreannya milik satu model, bukan akun.
+- Status HTTP-nya hampir selalu 403 generik. `qoder/errors.ts` memetakan kode di body
+  ke status sebenarnya, mis. kuota habis → 429 dengan cooldown minimal 5 menit dan
+  login kedaluwarsa → 401.
 
 ---
 
@@ -185,14 +200,32 @@ Ketika sebuah akun akhirnya gagal di level router (semua retry per-request habis
 atau response error), router memanggil `recordAccountError(accountId, message, errorKind)`.
 `errorKind` berasal dari `classifyError(err)`:
 
-- Status code yang tertanam di pesan adapter (`"X API error 429: ..."`) **lebih
-  diutamakan** daripada pencocokan teks bebas — isi body yang menyebut "401" di
-  dalam 502 tidak boleh salah klasifikasi, karena sekarang menggerakkan durasi
-  cooldown.
-  - `401` / `403` → `auth`
-  - `429` → `rate_limit`
+- `ProviderError.kind` yang diisi adapter selalu menang. Dipakai kalau status saja
+  menyesatkan, mis. 403 karena konten ditolak (bukan karena key jelek).
+- Status code (dari `ProviderError`, atau yang tertanam di pesan adapter
+  `"X API error 429: ..."`) **lebih diutamakan** daripada pencocokan teks bebas —
+  isi body yang menyebut "401" di dalam 502 tidak boleh salah klasifikasi, karena
+  menggerakkan durasi cooldown.
+  - `401` / `402` / `403` → `auth`
+  - `429` / `529` → `rate_limit`
+  - `400` dengan `error.details[].reason` = `API_KEY_INVALID` / `API_KEY_EXPIRED`
+    (Google) → `auth`
+  - 4xx lain dengan kata-kata akun (mis. `Incorrect API key provided`,
+    `organization has been disabled`) → `auth`
+  - 4xx lain dengan kata-kata kuota (mis. `rate_limit_exceeded`) → `rate_limit`
+  - 4xx lain kecuali `408` → `request`
   - status lain → `server_error`
 - Fallback teks: `"Unauthorized"` → auth, `"rate limit"` → rate_limit.
+
+`request` artinya request-nya yang salah (parameter, model tidak dikenal, konteks
+terlalu panjang), bukan akunnya: `recordAccountError` mengabaikannya, jadi akun
+tidak masuk cooldown. Usage record dan request log tetap ditulis. Tombol test koneksi
+dan test model memakai klasifikasi yang sama, jadi mencoba model yang tidak tersedia
+tidak mengistirahatkan akun yang sehat.
+
+Akun Antigravity tanpa project Google gagal dengan 422 kind `auth` sebelum request
+dikirim, dan masuk cooldown 5 menit. Pencarian project-nya diulang otomatis pada
+request berikutnya setelah itu.
 
 ### 3.2 Durasi cooldown (`computeCooldownMs`)
 
@@ -200,12 +233,17 @@ Cooldown dihitung dari tabel di bawah, lalu di-**floor** dengan `Retry-After`
 upstream bila ada (`minCooldownMs`): cooldown tidak pernah lebih pendek dari
 apa yang diminta server, tapi boleh lebih panjang (backoff rate_limit).
 `recordAccountError` menerima `minCooldownMs` opsional sebagai parameter ke-4.
+Google menaruh jedanya di body JSON, bukan di header: untuk 429/503 tanpa
+`Retry-After`, `providerError` membaca `quotaResetTimeStamp`, `retryDelay`, atau
+teks `reset after 2h7m` dari body. Nilai ini dibatasi 4 menit, karena kuota Google
+per keluarga model sedangkan cooldown berlaku untuk seluruh akun.
 
 | Error kind | Cooldown | Backoff level |
 |---|---|---|
 | `rate_limit` | `1000 × 2^(level−1)` ms, cap **4 menit** (level naik tiap error: 1s → 2s → 4s → 8s …) | naik 1, cap 8 |
 | `server_error` | **10 detik** tetap | reset 0 |
 | `auth` | **5 menit** tetap | reset 0 |
+| `request` | tidak ada | tidak berubah |
 
 Rasional:
 - **rate_limit** → backoff eksponensial: kalau akun terus kena rate limit,
@@ -311,12 +349,14 @@ cooldown), masing-masing lewat `attemptAccount` yang sama:
 for (account of availableAccounts)
   try   → attemptAccount(...)  → return 200
   catch → recordAccountError(account.id, msg, classifyError(err))
-          lanjut ke akun berikutnya
+          400/413/422 kind `request` → berhenti (akun lain akan menolak juga)
+          selain itu (termasuk 404 dan INVALID_MODEL_ID) → akun berikutnya
 
 setelah loop:
   tidak ada akun sama sekali    → 404
   semua koneksi di-disable      → 503 ("all connections are disabled")
-  semua akun sedang cooldown    → 503 ("are cooling down")
+  semua akun sedang cooldown    → 503 ("are cooling down") + header Retry-After
+  error terakhir kind `request` → status asli upstream, `invalid_request_error`
   semua sudah dicoba & gagal    → 502 (dengan pesan error terakhir)
 ```
 
@@ -328,7 +368,9 @@ tidak ada.
 
 `handleComboRoute` memakai `excludedMemberIds`: member yang gagal di-`recordAccountError`
 lalu disingkirkan, `nextFallback` memilih member berikutnya yang tersedia
-(cooldown-aware via `QuotaTracker.isAvailable`). Semua member habis → `503`.
+(cooldown-aware via `QuotaTracker.isAvailable`). Semua member habis → `503`,
+kecuali kalau semua yang dicoba menolak request-nya sendiri (kind `request`): status
+upstream terakhir yang diteruskan.
 Inner loop memakai `attemptAccount` yang sama dengan prefix route
 (±200 baris duplikasi hilang).
 
@@ -339,6 +381,15 @@ decrypt credential → `adapter.sendStream`/`send` → catat usage, quota,
 `recordAccountSuccess`, request log. Throw ke pemanggil saat upstream gagal,
 pemanggil yang memutuskan langkah failover berikutnya. Untuk streaming, retry
 tidak mengganggu karena `sendStream` baru dipanggil setelah fetch berhasil.
+
+Untuk streaming, `attemptAccount` menunggu chunk pertama yang berisi output
+sebelum mengembalikan stream. Error upstream sebelum itu (mis. throttling di dalam
+respons 200) melempar seperti error HTTP biasa, jadi tetap bisa failover. Setelah
+output mulai, failover tidak mungkin lagi: client mendapat frame error, dan
+`onComplete(usage, error)` mencatatnya sebagai kegagalan akun, dengan token yang
+sudah terpakai tetap dihitung ke kuota. Client yang memutus koneksi bukan kegagalan:
+`req.signal` membatalkan stream upstream juga selama menunggu chunk pertama, dan
+tidak ada akun atau member lain yang dicoba setelahnya.
 
 ---
 
@@ -381,6 +432,8 @@ Semua angka terkonsentrasi di dua tempat:
 | Cap `Retry-After` (10s, hanya delay retry level 1) | `retry.ts` → `MAX_RETRY_AFTER_MS` |
 | Jitter retry delay (±25%) | `retry.ts` → `jittered()` |
 | Timeout per attempt (60s) | `retry.ts` → `DEFAULT_TIMEOUT_MS` |
+| Timeout completion non-streaming (10m) | `retry.ts` → `LONG_REQUEST_TIMEOUT_MS` |
+| Cap jeda dari body Google (4m) | `retry.ts` → `MAX_GOOGLE_RETRY_MS` |
 | Base/jeda rate_limit (1s, cap 4m, level max 8) | `provider-registry.service.ts` → `COOLDOWN_CONFIG` |
 | Cooldown server_error (10s) & auth (5m) | `provider-registry.service.ts` → `COOLDOWN_CONFIG` |
 | Kolom retries log (migration 016) | `request_logs.retries` |
@@ -394,7 +447,9 @@ Semua angka terkonsentrasi di dua tempat:
 
 ```bash
 bun test src/server/providers/__tests__/retry.test.ts            # retry budget, network error, Retry-After
+bun test src/server/services/__tests__/router-errors.test.ts     # klasifikasi error, error di tengah stream, Retry-After
 bun test src/server/services/__tests__/provider-registry.test.ts # cooldown + backoff escalation, retry config round-trip, countCoolingDown
+bun test src/server/services/__tests__/test-connection.test.ts   # test koneksi/model: probe, klasifikasi, tanpa cooldown palsu
 bun test src/server/services/__tests__/quota-tracker.test.ts     # isAvailable cooldown-aware
 bun test src/server/services/__tests__/request-log.test.ts       # getRetryStats aggregate + retries round-trip
 bun test src/server/routes/__tests__/v1.routes.test.ts           # failover 502→200, 503 semua cooldown

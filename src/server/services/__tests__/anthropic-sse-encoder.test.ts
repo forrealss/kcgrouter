@@ -409,3 +409,108 @@ describe("encodeAnthropicStream failure handling", () => {
     expect(seen).toEqual([{ inputTokens: 5, outputTokens: 1 }]);
   });
 });
+
+/** Reads like a client that is slower than the upstream. */
+async function collectSlowly(
+  stream: ReadableStream<Uint8Array>,
+): Promise<string> {
+  let out = "";
+  for await (const bytes of stream) {
+    out += new TextDecoder().decode(bytes);
+    await Bun.sleep(1);
+  }
+  return out;
+}
+
+describe("encodeAnthropicStream end of stream", () => {
+  const encode = async (
+    source: ReadableStream<CanonicalStreamChunk>,
+    onComplete?: Parameters<typeof encodeAnthropicStream>[2],
+  ) =>
+    parseEvents(await collect(encodeAnthropicStream(source, opts, onComplete)));
+
+  test("usage sent after the finish reason reaches message_delta", async () => {
+    const events = await encode(
+      sourceOf([
+        { delta: "x" },
+        { finishReason: "length" },
+        { delta: "ignored" },
+        { usage: { inputTokens: 10, outputTokens: 5, cacheReadTokens: 4 } },
+      ]),
+    );
+    const names = events.map((e) => e.event);
+    expect(names.slice(-3)).toEqual([
+      "content_block_stop",
+      "message_delta",
+      "message_stop",
+    ]);
+    expect(names.filter((n) => n === "message_delta")).toHaveLength(1);
+    expect(JSON.stringify(events)).not.toContain("ignored");
+    const last = events.at(-2)?.data;
+    expect(last?.delta?.stop_reason).toBe("max_tokens");
+    expect(last?.usage as unknown).toEqual({
+      input_tokens: 6,
+      output_tokens: 5,
+      cache_read_input_tokens: 4,
+    });
+  });
+
+  test("content_filter becomes a refusal", async () => {
+    const events = await encode(sourceOf([{ finishReason: "content_filter" }]));
+    expect(events.at(-2)?.data.delta?.stop_reason).toBe("refusal");
+  });
+
+  test("the completion hook receives a source error once", async () => {
+    const errors: unknown[] = [];
+    await encode(failingSourceAfter([{ delta: "a" }], "boom"), (_u, err) => {
+      errors.push(err);
+    });
+    expect(errors.map((e) => (e as Error).message)).toEqual(["boom"]);
+  });
+
+  test("a connection lost after the finish reason is still a success", async () => {
+    const errors: unknown[] = [];
+    const events = await encode(
+      failingSourceAfter([{ delta: "a" }, { finishReason: "tool_call" }], "x"),
+      (_u, err) => {
+        errors.push(err);
+      },
+    );
+    expect(errors).toEqual([undefined]);
+    expect(events.some((e) => e.event === "error")).toBe(false);
+    expect(events.at(-2)?.data.delta?.stop_reason).toBe("tool_use");
+  });
+
+  test("a lost connection drops none of the frames before it", async () => {
+    const start = (id: string) => ({
+      toolCallStart: { toolCallId: id, toolName: "f" },
+    });
+    const names = async (chunks: CanonicalStreamChunk[]) =>
+      parseEvents(
+        await collectSlowly(
+          encodeAnthropicStream(failingSourceAfter(chunks, "reset"), opts),
+        ),
+      ).map((e) => `${e.event} ${e.data.index ?? ""}`.trim());
+
+    expect(
+      await names([start("a"), start("b"), { finishReason: "tool_call" }]),
+    ).toEqual([
+      "message_start",
+      "content_block_start 0",
+      "content_block_start 1",
+      "content_block_stop 0",
+      "content_block_stop 1",
+      "message_delta",
+      "message_stop",
+    ]);
+    expect(await names([{ delta: "Hi" }])).toEqual([
+      "message_start",
+      "content_block_start 0",
+      "content_block_delta 0",
+      "error",
+      "content_block_stop 0",
+      "message_delta",
+      "message_stop",
+    ]);
+  });
+});

@@ -5,6 +5,7 @@ import {
   addModel,
   importModels,
   listModels,
+  previewCommandCodeModels,
   previewOpenAIModels,
   previewQoderModels,
   updateModelLimits,
@@ -63,7 +64,7 @@ function qoderCatalogStub(modelListStatus = 200) {
             {
               key: "hidden-model",
               display_name: "Hidden",
-              enable: false, // cached but excluded from the usable list
+              enable: false,
               max_input_tokens: 131_072,
             },
           ],
@@ -122,10 +123,15 @@ describe("previewQoderModels + importModels", () => {
       stubFetch(qoderCatalogStub());
 
       const candidates = await previewQoderModels(provider.id, "pt-preview-a");
-      expect(candidates).toHaveLength(2); // hidden-model has enable:false
-      expect(candidates.map((c) => c.modelId)).toEqual(
-        expect.arrayContaining(["ultimate", "qmodel_latest"]),
-      );
+      // enable:false only hides a model in the Qoder IDE, and smodel/cmodel are
+      // served although the live list leaves them out.
+      expect(candidates.map((c) => c.modelId)).toEqual([
+        "ultimate",
+        "qmodel_latest",
+        "hidden-model",
+        "smodel",
+        "cmodel",
+      ]);
       expect(candidates.every((c) => !c.exists)).toBe(true);
 
       const qmodel = candidates.find((c) => c.modelId === "qmodel_latest");
@@ -150,7 +156,7 @@ describe("previewQoderModels + importModels", () => {
       stubFetch(qoderCatalogStub());
       const candidates = await previewQoderModels(provider.id, "pt-import-a");
 
-      // Import only one of the two candidates.
+      // Import only one of the candidates.
       const selected = candidates.filter((c) => c.modelId === "ultimate");
       const first = importModels(
         provider.id,
@@ -198,6 +204,59 @@ describe("previewQoderModels + importModels", () => {
       await expect(
         previewQoderModels(provider.id, "pt-preview-fail"),
       ).rejects.toThrow(/Failed to fetch Qoder models/);
+    } finally {
+      deleteProvider(provider.id);
+    }
+  });
+});
+
+describe("previewCommandCodeModels", () => {
+  test("maps the public catalog and flags existing models", async () => {
+    const provider = createProvider({
+      name: "CommandCodePreviewTest",
+      transport: "command-code",
+      baseUrl: "https://api.commandcode.ai/",
+      prefix: "ccprev",
+    });
+    try {
+      addModel(provider.id, "known/model", "Known");
+      const calls: string[] = [];
+      stubFetch(async (url) => {
+        calls.push(url);
+        return jsonResponse({
+          data: [
+            {
+              id: "known/model",
+              name: "Known",
+              context_length: 128_000,
+              supported_endpoints: ["/chat/completions"],
+            },
+            {
+              id: "responses/only",
+              name: "Not callable",
+              supported_endpoints: ["/responses"],
+            },
+          ],
+        });
+      });
+
+      expect(
+        await previewCommandCodeModels(provider.id, provider.baseUrl),
+      ).toEqual([
+        {
+          modelId: "known/model",
+          modelName: "Known",
+          contextLength: 128_000,
+          exists: true,
+        },
+      ]);
+      expect(calls).toEqual(["https://api.commandcode.ai/provider/v1/models"]);
+
+      restoreFetch?.();
+      stubFetch(async () => jsonResponse({}, 503));
+      await expect(
+        previewCommandCodeModels(provider.id, provider.baseUrl),
+      ).rejects.toThrow(/HTTP 503/);
     } finally {
       deleteProvider(provider.id);
     }

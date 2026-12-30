@@ -64,5 +64,3 @@ export function recordUsage(accountId: string, tokens: number): void {
     accountId,
   );
 }
-
-export type ErrorKind = "auth" | "rate_limit" | "server_error";

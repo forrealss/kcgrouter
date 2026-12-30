@@ -1,6 +1,11 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import type { CanonicalRequest, CanonicalStreamChunk } from "../../types";
 import { geminiAdapter } from "../adapter";
+
+const originalFetch = globalThis.fetch;
+afterEach(() => {
+  globalThis.fetch = originalFetch;
+});
 
 const req: CanonicalRequest = {
   messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }],
@@ -126,6 +131,7 @@ describe("gemini sendStream", () => {
     expect(JSON.parse(delta?.toolCallDelta?.arguments ?? "{}")).toEqual({
       city: "NYC",
     });
+    expect(chunks.find((c) => c.finishReason)?.finishReason).toBe("tool_call");
   });
 
   test("processes multiple parts in a single chunk (parts[0]-only regression)", async () => {
@@ -186,7 +192,7 @@ describe("gemini send (non-streaming)", () => {
       })) as unknown as typeof fetch;
   }
 
-  test("drops thought parts from the response content", async () => {
+  test("keeps thought parts apart from the answer", async () => {
     mockJson({
       candidates: [
         {
@@ -208,7 +214,10 @@ describe("gemini send (non-streaming)", () => {
       "gemini-2.5-pro",
     );
 
-    expect(res.message.content).toEqual([{ type: "text", text: "answer" }]);
+    expect(res.message.content).toEqual([
+      { type: "reasoning", text: "let me think" },
+      { type: "text", text: "answer" },
+    ]);
     expect(res.usage).toEqual({ inputTokens: 3, outputTokens: 2 });
     expect(res.finishReason).toBe("stop");
   });

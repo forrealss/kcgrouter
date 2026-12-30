@@ -1,13 +1,32 @@
+import { antigravityConfig } from "../../server/providers/antigravity/config";
+import { commandCodeConfig } from "../../server/providers/command-code/config";
+import { kiroConfig } from "../../server/providers/kiro/config";
+import { mimoConfig } from "../../server/providers/mimo/config";
+import { qoderConfig } from "../../server/providers/qoder/config";
 import { run } from "../client";
 
+const builtins = [
+  { name: "Kiro AI", config: kiroConfig },
+  { name: "Command Code", config: commandCodeConfig },
+  { name: "Xiaomi MiMo", config: mimoConfig },
+  { name: "Qoder", config: qoderConfig },
+  { name: "Google Antigravity", config: antigravityConfig },
+];
+
+/**
+ * Only inserts missing rows. A changed `baseUrl` in a config.ts also needs a
+ * migration to reach existing installs (see 026).
+ */
 export function seed(): void {
-  run(
-    `INSERT OR IGNORE INTO providers (id, name, transport, base_url, is_builtin, prefix, created_at)
-     VALUES
-       ('builtin-kiro', 'Kiro AI', 'kiro', 'https://codewhisperer.us-east-1.amazonaws.com', 1, 'kiro', datetime('now')),
-       ('builtin-command-code', 'Command Code', 'command-code', 'https://api.commandcode.ai', 1, 'command-code', datetime('now')),
-       ('builtin-mimo', 'Xiaomi MiMo', 'mimo', 'https://api.xiaomimimo.com/v1', 1, 'mimo', datetime('now')),
-       ('builtin-qoder', 'Qoder', 'qoder', 'https://api3.qoder.sh', 1, 'qoder', datetime('now')),
-       ('builtin-antigravity', 'Google Antigravity', 'antigravity', 'https://daily-cloudcode-pa.googleapis.com', 1, 'antigravity', datetime('now'))`,
-  );
+  for (const { name, config } of builtins) {
+    run(
+      `INSERT OR IGNORE INTO providers (id, name, transport, base_url, is_builtin, prefix, created_at)
+       VALUES (?, ?, ?, ?, 1, ?, datetime('now'))`,
+      `builtin-${config.transport}`,
+      name,
+      config.transport,
+      config.baseUrl,
+      config.transport,
+    );
+  }
 }

@@ -23,6 +23,11 @@ interface EarlyStreamKeepaliveOptions {
   /** In-band error frame emitted when the upstream never produced a stream. */
   errorFrame?: Uint8Array;
   /**
+   * SSE event name for a JSON error response that arrives after the stream was
+   * opened. Anthropic clients need "error"; OpenAI frames have no event name.
+   */
+  errorEvent?: string;
+  /**
    * Final frame appended when the wrapped stream ends. Defaults to OpenAI's
    * `[DONE]` sentinel. Set to `null` for Anthropic responses, which terminate
    * with their own `message_stop` event.
@@ -30,6 +35,21 @@ interface EarlyStreamKeepaliveOptions {
   doneFrame?: Uint8Array | null;
   /** SSE headers for the wrapper response. Defaults to OpenAI SSE headers. */
   headers?: Record<string, string>;
+}
+
+/** The JSON error a handler answered with, as an SSE frame; null otherwise. */
+async function errorFrameFromResponse(
+  response: Response,
+  event: string | undefined,
+): Promise<Uint8Array | null> {
+  try {
+    const body = (await response.json()) as { error?: unknown } | null;
+    if (!body?.error) return null;
+    const prefix = event ? `event: ${event}\n` : "";
+    return encoder.encode(`${prefix}data: ${JSON.stringify(body)}\n\n`);
+  } catch {
+    return null;
+  }
 }
 
 export async function withEarlyStreamKeepalive(
@@ -150,7 +170,10 @@ export async function withEarlyStreamKeepalive(
               }
             }
           } else {
-            controller.enqueue(errorFrame);
+            controller.enqueue(
+              (await errorFrameFromResponse(response, options.errorEvent)) ??
+                errorFrame,
+            );
           }
         }
       } catch {

@@ -1,10 +1,15 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import type {
   CanonicalContentPart,
   CanonicalRequest,
   CanonicalStreamChunk,
 } from "../../types";
 import { kiroAdapter } from "../adapter";
+
+const realFetch = globalThis.fetch;
+afterEach(() => {
+  globalThis.fetch = realFetch;
+});
 
 function textPart(parts: CanonicalContentPart[]): string | undefined {
   const part = parts.find(
@@ -544,8 +549,9 @@ test("same-chunk trailer frames are still drained for usage before finishing", a
 
   const finish = chunks.find((c) => c.finishReason);
   expect(finish?.finishReason).toBe("stop");
-  // 9% of claude-sonnet-5's 1M context window; output = chars("hi")/4, min 1.
-  expect(finish?.usage).toEqual({ inputTokens: 90_000, outputTokens: 1 });
+  // 9% of claude-sonnet-5's 1M context window, output included.
+  // Output = chars("hi")/4, min 1.
+  expect(finish?.usage).toEqual({ inputTokens: 89_999, outputTokens: 1 });
 });
 
 test("usageEvent carries real token usage like metricsEvent", async () => {
@@ -583,8 +589,8 @@ test("fallback estimates usage when no token frames arrive", async () => {
 
   const finish = chunks.find((c) => c.finishReason);
   expect(finish?.finishReason).toBe("stop");
-  // 4% of 1M context; output = chars("Halo")/4, min 1.
-  expect(finish?.usage).toEqual({ inputTokens: 40_000, outputTokens: 1 });
+  // 4% of 1M context, output included; output = chars("Halo")/4, min 1.
+  expect(finish?.usage).toEqual({ inputTokens: 39_999, outputTokens: 1 });
 });
 
 describe("non-streaming send() usage", () => {
@@ -618,8 +624,8 @@ describe("non-streaming send() usage", () => {
     const res = await kiroAdapter.send(req, { apiKey: "k" }, "claude-sonnet-5");
 
     expect(textPart(res.message.content)).toBe("Hello world");
-    // 4% of 1M context; output = chars("Hello world")/4, min 1.
-    expect(res.usage).toEqual({ inputTokens: 40_000, outputTokens: 2 });
+    // 4% of 1M context, output included; output = chars("Hello world")/4.
+    expect(res.usage).toEqual({ inputTokens: 39_998, outputTokens: 2 });
     expect(res.finishReason).toBe("stop");
   });
 
@@ -708,7 +714,7 @@ describe("non-streaming send() completeness", () => {
     expect(res.finishReason).toBe("tool_call");
   });
 
-  test("reasoning frames are dropped from the response content", async () => {
+  test("reasoning frames are kept apart from the answer", async () => {
     mockFetch(
       concat([
         buildFrame("reasoningContentEvent", { reasoningText: { text: "hmm" } }),
@@ -719,6 +725,310 @@ describe("non-streaming send() completeness", () => {
 
     const res = await kiroAdapter.send(req, { apiKey: "k" }, "claude-sonnet-5");
 
-    expect(textPart(res.message.content)).toBe("answer");
+    expect(res.message.content).toEqual([
+      { type: "reasoning", text: "hmm" },
+      { type: "text", text: "answer" },
+    ]);
+  });
+
+  test("inline thinking does not leak into the answer", async () => {
+    mockFetch(
+      concat([
+        buildFrame("assistantResponseEvent", {
+          content: "<thinking>x</thinking>y",
+        }),
+        buildFrame("messageStopEvent", {}),
+      ]),
+    );
+
+    const res = await kiroAdapter.send(req, { apiKey: "k" }, "claude-sonnet-5");
+
+    expect(textPart(res.message.content)).toBe("y");
+  });
+
+  test("resolves while the upstream holds the socket open", async () => {
+    mockFetchNoClose(
+      concat([
+        buildFrame("toolUseEvent", { toolUseId: "t1", name: "now" }),
+        buildFrame("metadataEvent", {}),
+        buildFrame("meteringEvent", {}),
+      ]),
+    );
+
+    const res = await kiroAdapter.send(req, { apiKey: "k" }, "claude-sonnet-5");
+
+    expect(res.message.content).toEqual([
+      { type: "tool_call", id: "t1", name: "now", arguments: {} },
+    ]);
+  });
+
+  test("rejects on an exception frame", async () => {
+    mockFetch(
+      concat([
+        buildFrame("assistantResponseEvent", { content: "partial" }),
+        buildFrameWithHeaders(
+          {
+            ":message-type": "exception",
+            ":exception-type": "ThrottlingException",
+          },
+          { message: "slow down" },
+        ),
+      ]),
+    );
+
+    await expect(
+      kiroAdapter.send(req, { apiKey: "k" }, "claude-sonnet-5"),
+    ).rejects.toMatchObject({ status: 429 });
+  });
+});
+
+/** Mocks fetch so that every array item arrives in a read of its own. */
+function mockFetchReads(reads: Uint8Array[], { close = false } = {}) {
+  globalThis.fetch = (async () =>
+    new Response(
+      new ReadableStream({
+        async start(controller) {
+          for (const read of reads) {
+            await Bun.sleep(1);
+            controller.enqueue(read);
+          }
+          if (close) controller.close();
+        },
+      }),
+      { status: 200 },
+    )) as unknown as typeof fetch;
+}
+
+async function stream(model = "claude-sonnet-5", request = req) {
+  return drain(await kiroAdapter.sendStream(request, { apiKey: "k" }, model));
+}
+
+const text = (content: string) =>
+  buildFrame("assistantResponseEvent", { content });
+const finishOf = (chunks: CanonicalStreamChunk[]) =>
+  chunks.find((c) => c.finishReason);
+
+describe("reads that produce no output", () => {
+  test("a frame split over three reads", async () => {
+    const frame = text("hello");
+    mockFetchReads([
+      frame.subarray(0, 3),
+      frame.subarray(3, 20),
+      concat([frame.subarray(20), buildFrame("meteringEvent", {})]),
+    ]);
+    const chunks = await stream();
+    expect(chunks.map((c) => c.delta ?? "").join("")).toBe("hello");
+  });
+
+  test("non-text frames in reads of their own", async () => {
+    mockFetchReads([
+      buildFrame("initial-response", {}),
+      text("hi"),
+      buildFrame("metricsEvent", { inputTokens: 3, outputTokens: 1 }),
+      buildFrame("metadataEvent", {}),
+    ]);
+    const chunks = await stream();
+    expect(finishOf(chunks)?.usage).toEqual({
+      inputTokens: 3,
+      outputTokens: 1,
+    });
+  });
+});
+
+describe("trailer", () => {
+  test("waits for a usage frame that arrives after metadataEvent", async () => {
+    mockFetchReads([
+      text("Halo"),
+      buildFrame("metadataEvent", {}),
+      buildFrame("contextUsageEvent", { contextUsagePercentage: 4 }),
+    ]);
+    const started = performance.now();
+    const chunks = await stream();
+    expect(finishOf(chunks)?.usage?.inputTokens).toBe(39_999);
+    expect(performance.now() - started).toBeLessThan(400);
+  });
+
+  test("the wait is bounded when no usage frame comes", async () => {
+    mockFetchReads([text("Halo"), buildFrame("metadataEvent", {})]);
+    const started = performance.now();
+    const chunks = await stream();
+    expect(finishOf(chunks)?.finishReason).toBe("stop");
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  test("a socket that breaks after metadataEvent does not fail the turn", async () => {
+    globalThis.fetch = (async () =>
+      new Response(
+        new ReadableStream({
+          async start(controller) {
+            controller.enqueue(
+              concat([text("Halo"), buildFrame("metadataEvent", {})]),
+            );
+            await Bun.sleep(5);
+            controller.error(new Error("socket closed"));
+          },
+        }),
+      )) as unknown as typeof fetch;
+    expect(finishOf(await stream())?.finishReason).toBe("stop");
+  });
+
+  test.each([
+    ["MAX_TOKENS", "length"],
+    ["MODEL_CONTEXT_WINDOW_EXCEEDED", "length"],
+    ["CONTENT_FILTERED", "content_filter"],
+    ["END_TURN", "stop"],
+  ] as const)("stop reason %s finishes as %s", async (stopReason, expected) => {
+    for (const frame of [
+      buildFrame("metadataEvent", { stopReason }),
+      buildFrame("messageStopEvent", { messageStopEvent: { stopReason } }),
+    ]) {
+      mockFetch(concat([text("hi"), frame, buildFrame("meteringEvent", {})]));
+      expect(finishOf(await stream())?.finishReason).toBe(expected);
+    }
+  });
+
+  test("a malformed stop is an error, after the text before it", async () => {
+    mockFetchNoClose(
+      concat([
+        text("hi"),
+        buildFrame("metadataEvent", { stopReason: "MALFORMED_MODEL_OUTPUT" }),
+        buildFrame("meteringEvent", {}),
+      ]),
+    );
+    const reader = (
+      await kiroAdapter.sendStream(req, { apiKey: "k" }, "claude-sonnet-5")
+    ).getReader();
+    expect((await reader.read()).value?.delta).toBe("hi");
+    await expect(reader.read()).rejects.toMatchObject({ status: 502 });
+  });
+
+  test("metadataEvent can carry real token usage", async () => {
+    mockFetch(
+      concat([
+        text("hi"),
+        buildFrame("metadataEvent", {
+          usage: { inputTokens: 12, outputTokens: 7 },
+        }),
+      ]),
+    );
+    expect(finishOf(await stream())?.usage).toEqual({
+      inputTokens: 12,
+      outputTokens: 7,
+    });
+  });
+
+  test("tool calls count as output, against the model's own window", async () => {
+    mockFetch(
+      concat([
+        buildFrame("toolUseEvent", {
+          toolUseId: "t1",
+          name: "bash",
+          input: { command: "ls" },
+        }),
+        buildFrame("contextUsageEvent", { contextUsagePercentage: 1 }),
+        buildFrame("metadataEvent", {}),
+      ]),
+    );
+    // "bash" + {"command":"ls"} = 20 characters.
+    expect(finishOf(await stream("gpt-5.6-sol"))?.usage).toEqual({
+      inputTokens: 9_995,
+      outputTokens: 5,
+    });
+  });
+});
+
+describe("upstream failures", () => {
+  test.each([
+    ["ThrottlingException", 429],
+    ["ValidationException", 400],
+    ["ServiceUnavailableException", 503],
+    ["InternalServerException", 502],
+  ])("exception %s maps to %i", async (type, status) => {
+    mockFetchNoClose(
+      buildFrameWithHeaders(
+        { ":message-type": "exception", ":exception-type": type },
+        { message: "nope" },
+      ),
+    );
+    await expect(stream()).rejects.toMatchObject({
+      status,
+      message: `Kiro API error ${status}: ${type}: nope`,
+    });
+  });
+
+  test("error frames fail the stream", async () => {
+    mockFetchNoClose(
+      buildFrameWithHeaders(
+        {
+          ":message-type": "error",
+          ":error-code": "ThrottlingError",
+          ":error-message": "slow down",
+        },
+        {},
+      ),
+    );
+    await expect(stream()).rejects.toMatchObject({
+      status: 429,
+      message: "Kiro API error 429: ThrottlingError: slow down",
+    });
+  });
+
+  test.each([
+    ["zero", 0],
+    ["huge", 0xffffffff],
+  ])("a frame of %s length is rejected", async (_, length) => {
+    const prelude = new Uint8Array(16);
+    new DataView(prelude.buffer).setUint32(0, length);
+    mockFetchNoClose(prelude);
+    await expect(stream()).rejects.toMatchObject({ status: 502 });
+  });
+
+  test("an empty response is rejected", async () => {
+    mockFetch(new Uint8Array(0));
+    await expect(stream()).rejects.toMatchObject({ status: 502 });
+  });
+});
+
+describe("tool calls", () => {
+  test("parallel calls without an id stay separate", async () => {
+    mockFetch(
+      concat([
+        buildFrame("toolUseEvent", [{ name: "a" }, { name: "b" }]),
+        buildFrame("meteringEvent", {}),
+      ]),
+    );
+    const ids = (await stream()).flatMap((c) =>
+      c.toolCallStart ? [c.toolCallStart.toolCallId] : [],
+    );
+    expect(new Set(ids).size).toBe(2);
+  });
+
+  test("a truncated tool name is restored in the reply", async () => {
+    const name = `mcp__server__${"x".repeat(62)}`;
+    // Echoes the wire name back, like the model does.
+    globalThis.fetch = (async (_url: string, init: RequestInit) => {
+      const body = JSON.parse(init.body as string);
+      const wire =
+        body.conversationState.currentMessage.userInputMessage
+          .userInputMessageContext.tools[0].toolSpecification.name;
+      expect(wire).not.toBe(name);
+      return new Response(
+        concat([
+          buildFrame("toolUseEvent", { toolUseId: "t1", name: wire }),
+          buildFrame("meteringEvent", {}),
+        ]).slice(),
+      );
+    }) as unknown as typeof fetch;
+
+    const request = { ...req, tools: [{ name }] };
+    const start = (await stream("claude-sonnet-5", request)).find(
+      (c) => c.toolCallStart,
+    );
+    expect(start?.toolCallStart?.toolName).toBe(name);
+
+    const res = await kiroAdapter.send(request, { apiKey: "k" }, "glm-5");
+    expect(res.message.content).toEqual([
+      { type: "tool_call", id: "t1", name, arguments: {} },
+    ]);
   });
 });

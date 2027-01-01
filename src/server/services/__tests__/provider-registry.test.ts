@@ -221,6 +221,7 @@ describe("ProviderRegistry — Provider Account CRUD", () => {
 
     const cred = getDecryptedCredential(acct.id);
     expect(cred.apiKey).toBe("sk_secret_abc123");
+    expect(cred.accountId).toBe(acct.id);
 
     deleteProvider(provider.id);
   });
@@ -393,6 +394,23 @@ describe("ProviderRegistry — Provider Account CRUD", () => {
     expect(afterSuccess?.cooldownUntil).toBeNull();
     expect(afterSuccess?.backoffLevel).toBe(0);
     expect(afterSuccess?.lastError).toBeNull();
+
+    deleteProvider(provider.id);
+  });
+
+  test("recordAccountError ignores errors caused by the request itself", () => {
+    const provider = createProvider({
+      name: `RequestKind-${Date.now()}`,
+      transport: "openai",
+      baseUrl: "https://rk.com",
+      prefix: `requestkind-${Date.now()}`,
+    });
+    const acct = addAccount(provider.id, { label: "RK", apiKey: "sk_rk" });
+
+    recordAccountError(acct.id, "OpenAI API error 400: bad", "request", 60_000);
+    const after = getAccount(acct.id);
+    expect(after?.status).toBe("active");
+    expect(after?.cooldownUntil).toBeNull();
 
     deleteProvider(provider.id);
   });

@@ -1,14 +1,27 @@
-import { afterAll, describe, expect, mock, test } from "bun:test";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  mock,
+  test,
+} from "bun:test";
 import {
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { runMigrations } from "../../../db/migrations";
-import { addModel } from "../../services/model-registry.service";
+import {
+  addModel,
+  deleteModel,
+  updateModelLimits,
+} from "../../services/model-registry.service";
 import { createProvider } from "../../services/provider-registry.service";
 import { claudeTool } from "../claude";
 import { coworkTool } from "../cowork";
@@ -29,6 +42,19 @@ mock.module("node:os", () => ({
   tmpdir: () => tmpBase,
 }));
 
+// These relocate the config files, so a value from the real shell would point
+// the tests at the user's own config.
+const CONFIG_DIR_VARS = [
+  "OPENCODE_CONFIG_DIR",
+  "XDG_CONFIG_HOME",
+  "PI_CODING_AGENT_DIR",
+] as const;
+for (const name of CONFIG_DIR_VARS) delete process.env[name];
+
+afterEach(() => {
+  for (const name of CONFIG_DIR_VARS) delete process.env[name];
+});
+
 afterAll(() => {
   if (testHome) rmSync(testHome, { recursive: true, force: true });
 });
@@ -36,6 +62,28 @@ afterAll(() => {
 function readJsonFile(p: string): Record<string, unknown> {
   return JSON.parse(readFileSync(p, "utf-8")) as Record<string, unknown>;
 }
+
+function writeFile(p: string, content: string): void {
+  mkdirSync(dirname(p), { recursive: true });
+  writeFileSync(p, content);
+}
+
+// Routed models with known limits, under the prefix "lim".
+let limitsProviderId = "";
+beforeAll(() => {
+  runMigrations();
+  const { id } = createProvider({
+    name: "Limits Test Provider",
+    transport: "openai",
+    baseUrl: "https://api.example.com/v1",
+    prefix: "lim",
+  });
+  limitsProviderId = id;
+  addModel(id, "small", "Small", 200_000, 32_000);
+  addModel(id, "medium", "Medium", 272_000, 64_000);
+  addModel(id, "big", "Big", 1_000_000, 64_000);
+  addModel(id, "claude-sonnet-4.5", "Claude", 100_000, 64_000);
+});
 
 const claudeConfigPath = () => join(testHome, ".claude", "settings.json");
 const coworkConfigDir = () =>
@@ -142,6 +190,93 @@ describe("claudeTool (Claude Code)", () => {
     expect(env.ANTHROPIC_AUTH_TOKEN).toBeUndefined();
     expect(claudeTool.read().configured).toBe(false);
   });
+
+  test("role slots do not advertise a default that nothing applies", () => {
+    for (const slot of claudeTool.form?.roleSlots ?? []) {
+      expect(Object.keys(slot).sort()).toEqual(["envKey", "label"]);
+    }
+  });
+});
+
+describe("claudeTool context window", () => {
+  const KEY = "CLAUDE_CODE_MAX_CONTEXT_TOKENS";
+  const FABLE = "ANTHROPIC_DEFAULT_FABLE_MODEL";
+  const OPUS = "ANTHROPIC_DEFAULT_OPUS_MODEL";
+  const SONNET = "ANTHROPIC_DEFAULT_SONNET_MODEL";
+  const HAIKU = "ANTHROPIC_DEFAULT_HAIKU_MODEL";
+  const baseUrl = "http://localhost:4000";
+
+  const env = () =>
+    (readJsonFile(claudeConfigPath()).env ?? {}) as Record<string, unknown>;
+  const applySlots = (roleSlots: Record<string, string>) => {
+    claudeTool.apply({ baseUrl, roleSlots });
+    return env()[KEY];
+  };
+
+  test("writes the smallest window of the configured roles", () => {
+    writeFile(claudeConfigPath(), "{}");
+    expect(applySlots({ [OPUS]: "lim/medium" })).toBe("272000");
+    expect(applySlots({ [OPUS]: "lim/medium", [SONNET]: "lim/small" })).toBe(
+      "200000",
+    );
+    // Haiku only counts on its own.
+    expect(applySlots({ [OPUS]: "lim/medium", [HAIKU]: "lim/small" })).toBe(
+      "272000",
+    );
+    expect(applySlots({ [HAIKU]: "lim/small" })).toBe("200000");
+  });
+
+  test("clears its own value when no limit applies", () => {
+    for (const model of ["lim/big", "my-combo", "lim/unknown"]) {
+      expect(applySlots({ [OPUS]: "lim/small" })).toBe("200000");
+      expect(applySlots({ [OPUS]: model })).toBeUndefined();
+    }
+  });
+
+  test("ignores ids Claude Code recognises", () => {
+    expect(
+      applySlots({ [FABLE]: "lim/claude-sonnet-4.5", [OPUS]: "lim/small" }),
+    ).toBe("200000");
+    expect(applySlots({ [OPUS]: "lim/claude-sonnet-4.5" })).toBeUndefined();
+  });
+
+  test("uses the active model of the generic payload", () => {
+    claudeTool.apply({
+      baseUrl,
+      models: ["lim/small", "lim/medium"],
+      activeModel: "lim/medium",
+    });
+    expect(env()[KEY]).toBe("272000");
+    claudeTool.remove();
+    expect(env()[KEY]).toBeUndefined();
+  });
+
+  test("keeps a value the user set", () => {
+    writeFile(claudeConfigPath(), JSON.stringify({ env: { [KEY]: "150000" } }));
+    expect(applySlots({ [OPUS]: "lim/small" })).toBe("150000");
+    expect(applySlots({ [OPUS]: "lim/big" })).toBe("150000");
+    claudeTool.remove();
+    expect(env()).toEqual({ [KEY]: "150000" });
+  });
+
+  test("still owns its value after the model's limit changes", () => {
+    writeFile(claudeConfigPath(), "{}");
+    const { id } = addModel(limitsProviderId, "moving", "M", 200_000, 32_000);
+    expect(applySlots({ [OPUS]: "lim/moving" })).toBe("200000");
+    updateModelLimits(id, { contextLength: 64_000 });
+    expect(applySlots({ [OPUS]: "lim/moving" })).toBe("64000");
+    deleteModel(id);
+    claudeTool.remove();
+    expect(readJsonFile(claudeConfigPath())).toEqual({});
+  });
+
+  test("remove leaves a broken or foreign config alone", () => {
+    for (const text of ['{ "hooks": {} "env": {} }', '{"env":{"A":"1"}}']) {
+      writeFile(claudeConfigPath(), text);
+      claudeTool.remove();
+      expect(readFileSync(claudeConfigPath(), "utf-8")).toBe(text);
+    }
+  });
 });
 
 describe("coworkTool (Claude Cowork)", () => {
@@ -245,9 +380,9 @@ describe("opencodeTool (OpenCode)", () => {
     expect(status.details?.subagentModel).toBe("cc/claude-haiku-4-5-20251001");
 
     const config = readJsonFile(configPath());
-    const explorer = config.agent as Record<string, unknown>;
-    expect(explorer.explorer).toEqual({
-      model: "kcgrouter/cc/claude-haiku-4-5-20251001",
+    // `explore` is OpenCode's built-in subagent.
+    expect(config.agent).toEqual({
+      explore: { model: "kcgrouter/cc/claude-haiku-4-5-20251001" },
     });
   });
 
@@ -302,6 +437,194 @@ describe("opencodeTool (OpenCode)", () => {
     });
     expect(opencodeTool.read().details?.apiKey).toBeNull();
   });
+
+  const applyModels = (models: string[], subagentModel?: string) =>
+    opencodeTool.apply({
+      baseUrl: "http://localhost:4000/v1",
+      models,
+      subagentModel,
+    });
+  const writeConfig = (config: unknown) =>
+    writeFile(configPath(), JSON.stringify(config));
+  const savedModels = (p = configPath()) =>
+    (
+      readJsonFile(p).provider as {
+        kcgrouter: { models: Record<string, Record<string, unknown>> };
+      }
+    ).kcgrouter.models;
+
+  test("moves the subagent model from the old explorer entry", () => {
+    applyModels(["lim/big"]);
+    const config = readJsonFile(configPath());
+    writeConfig({
+      ...config,
+      agent: { explorer: { model: "kcgrouter/lim/small" } },
+    });
+    expect(opencodeTool.read().details?.subagentModel).toBe("lim/small");
+
+    applyModels(["lim/big"], "lim/small");
+    expect(readJsonFile(configPath()).agent).toEqual({
+      explore: { model: "kcgrouter/lim/small" },
+    });
+  });
+
+  test("keeps the user's own agent settings", () => {
+    writeConfig({
+      agent: {
+        explorer: { model: "kcgrouter/lim/small", description: "mine" },
+        explore: { model: "openai/gpt", temperature: 0.1 },
+      },
+    });
+    // An empty subagent field must not clear a model that is not ours.
+    applyModels(["lim/big"], "");
+    expect(readJsonFile(configPath()).agent).toEqual({
+      explorer: { description: "mine" },
+      explore: { model: "openai/gpt", temperature: 0.1 },
+    });
+
+    applyModels(["lim/big"], "lim/small");
+    opencodeTool.remove();
+    expect(readJsonFile(configPath())).toEqual({
+      agent: {
+        explorer: { description: "mine" },
+        explore: { temperature: 0.1 },
+      },
+    });
+  });
+
+  test("writes known limits and keeps hand-set model fields", () => {
+    writeConfig({
+      provider: {
+        kcgrouter: {
+          models: {
+            "lim/small": {
+              name: "lim/small",
+              modalities: { input: ["text"], output: ["text"] },
+              variants: { high: {} },
+            },
+            "lim/medium": { name: "lim/medium" },
+          },
+        },
+      },
+    });
+    applyModels(["lim/small", "lim/unknown"]);
+
+    expect(savedModels()).toEqual({
+      "lim/small": {
+        name: "lim/small",
+        modalities: { input: ["text"], output: ["text"] },
+        variants: { high: {} },
+        limit: { context: 200_000, output: 32_000 },
+      },
+      "lim/unknown": {
+        name: "lim/unknown",
+        modalities: { input: ["text", "image"], output: ["text"] },
+      },
+    });
+  });
+
+  test("updates an existing opencode.jsonc and keeps its comments", () => {
+    const dir = join(testHome, "opencode-jsonc");
+    process.env.OPENCODE_CONFIG_DIR = dir;
+    const jsoncPath = join(dir, "opencode.jsonc");
+    writeFile(
+      jsoncPath,
+      `{
+  // my theme
+  "theme": "dark",
+  "provider": {
+    // local models
+    "ollama": { "npm": "x", },
+  },
+}
+`,
+    );
+    applyModels(["lim/big"]);
+
+    expect(opencodeTool.getConfigPath()).toBe(jsoncPath);
+    expect(existsSync(join(dir, "opencode.json"))).toBe(false);
+    const text = readFileSync(jsoncPath, "utf-8");
+    expect(text).toContain("// my theme");
+    expect(text).toContain("// local models");
+    const status = opencodeTool.read();
+    expect(status.configured).toBe(true);
+    expect(status.details?.activeModel).toBe("lim/big");
+
+    opencodeTool.remove();
+    const after = readFileSync(jsoncPath, "utf-8");
+    expect(after).toContain("// local models");
+    expect(after).not.toContain("kcgrouter");
+  });
+
+  test("remove keeps the comments around its entry", () => {
+    const entry = '"kcgrouter": { "models": {} }';
+    for (const [before, after] of [
+      [
+        `{\n  "provider": {\n    ${entry}, // my ollama\n    "ollama": {}\n  }\n}\n`,
+        `{\n  "provider": {\n     // my ollama\n    "ollama": {}\n  }\n}\n`,
+      ],
+      [
+        `{\n  "provider": {\n    "ollama": {}, // do not delete\n    ${entry}\n  }\n}\n`,
+        `{\n  "provider": {\n    "ollama": {} // do not delete\n  }\n}\n`,
+      ],
+      [
+        `{\n  // top comment\n  "provider": { ${entry} },\n  "theme": "x"\n}\n`,
+        `{\n  // top comment\n  "theme": "x"\n}\n`,
+      ],
+    ] as const) {
+      writeFile(configPath(), before);
+      opencodeTool.remove();
+      expect(readFileSync(configPath(), "utf-8")).toBe(after);
+    }
+  });
+
+  test("removing the only entry next to a trailing comma stays valid", () => {
+    writeFile(
+      configPath(),
+      '{ "agent": { "explore": { "model": "kcgrouter/lim/big", }, }, "provider": { "kcgrouter": { "models": {}, }, }, }',
+    );
+    opencodeTool.remove();
+    expect(readJsonFile(configPath())).toEqual({});
+  });
+
+  test("refuses to write over a broken config", () => {
+    writeFile(configPath(), '{ "theme": "dark",, }');
+    expect(() => applyModels(["lim/big"])).toThrow(/syntax error/);
+    opencodeTool.remove();
+    expect(readFileSync(configPath(), "utf-8")).toBe('{ "theme": "dark",, }');
+    writeFile(configPath(), "{}");
+  });
+
+  test("moves an entry from opencode.json once opencode.jsonc exists", () => {
+    const dir = join(testHome, "opencode-both");
+    process.env.OPENCODE_CONFIG_DIR = dir;
+    const jsonPath = join(dir, "opencode.json");
+    opencodeTool.apply({
+      baseUrl: "http://localhost:4000/v1",
+      apiKey: "sk-old",
+      models: ["lim/small"],
+    });
+    expect(existsSync(jsonPath)).toBe(true);
+    writeFile(join(dir, "opencode.jsonc"), "{}");
+    expect(opencodeTool.read().details?.models).toEqual(["lim/small"]);
+
+    applyModels(["lim/big"]);
+    expect(readJsonFile(jsonPath)).toEqual({});
+    expect(opencodeTool.read().details).toMatchObject({
+      apiKey: "sk-old",
+      models: ["lim/big"],
+    });
+  });
+
+  test("honours XDG_CONFIG_HOME and ignores relative overrides", () => {
+    process.env.XDG_CONFIG_HOME = join(testHome, "xdg");
+    expect(opencodeTool.getConfigPath()).toBe(
+      join(testHome, "xdg", "opencode", "opencode.json"),
+    );
+    process.env.XDG_CONFIG_HOME = "relative";
+    process.env.OPENCODE_CONFIG_DIR = "relative";
+    expect(opencodeTool.getConfigPath()).toBe(configPath());
+  });
 });
 
 describe("piTool (Pi)", () => {
@@ -330,10 +653,10 @@ describe("piTool (Pi)", () => {
     expect(provider.api).toBe("openai-completions");
     expect(provider.apiKey).toBe("sk-test");
     // No matching DB provider/model exists yet in this isolated test env,
-    // so entries fall back to bare {id} (Pi's own defaults apply).
+    // so no limits are written (Pi's own defaults apply).
     expect(provider.models).toEqual([
-      { id: "cc/claude-sonnet-5" },
-      { id: "cc/claude-opus-5" },
+      { id: "cc/claude-sonnet-5", input: ["text", "image"] },
+      { id: "cc/claude-opus-5", input: ["text", "image"] },
     ]);
 
     const settings = readJsonFile(settingsConfigPath());
@@ -379,8 +702,15 @@ describe("piTool (Pi)", () => {
     expect(afterSettings.defaultModel).toBeUndefined();
   });
 
+  test("remove leaves a broken config alone", () => {
+    const text = '{ "providers": { "ollama": {} "x": {} } }';
+    writeFile(modelsConfigPath(), text);
+    piTool.remove();
+    expect(readFileSync(modelsConfigPath(), "utf-8")).toBe(text);
+    writeFile(modelsConfigPath(), "{}");
+  });
+
   test("apply enriches models with real contextWindow/maxTokens from the DB", () => {
-    runMigrations();
     const provider = createProvider({
       name: "Pi Test Provider",
       transport: "openai",
@@ -407,9 +737,46 @@ describe("piTool (Pi)", () => {
     expect(kcgrouterProvider.models).toEqual([
       {
         id: "pitest/big-context-model",
+        input: ["text", "image"],
         contextWindow: 1_000_000,
         maxTokens: 64_000,
       },
     ]);
+  });
+
+  test("re-apply keeps hand-set model fields and refreshes the limits", () => {
+    const custom = {
+      id: "lim/small",
+      name: "My model",
+      input: ["text"],
+      thinkingLevelMap: { high: "max" },
+    };
+    writeFile(
+      modelsConfigPath(),
+      JSON.stringify({
+        providers: { kcgrouter: { models: [{ ...custom, contextWindow: 1 }] } },
+      }),
+    );
+    piTool.apply({
+      baseUrl: "http://localhost:4000/v1",
+      models: ["lim/small"],
+    });
+
+    const { providers } = readJsonFile(modelsConfigPath()) as {
+      providers: { kcgrouter: { models: unknown[] } };
+    };
+    expect(providers.kcgrouter.models).toEqual([
+      { ...custom, contextWindow: 200_000, maxTokens: 32_000 },
+    ]);
+  });
+
+  test("PI_CODING_AGENT_DIR moves both files", () => {
+    process.env.PI_CODING_AGENT_DIR = "~/pi-alt";
+    piTool.apply({ baseUrl: "http://localhost:4000/v1", models: ["lim/big"] });
+    expect(existsSync(join(testHome, "pi-alt", "models.json"))).toBe(true);
+    expect(existsSync(join(testHome, "pi-alt", "settings.json"))).toBe(true);
+
+    process.env.PI_CODING_AGENT_DIR = "relative";
+    expect(piTool.getConfigPath()).toBe(modelsConfigPath());
   });
 });

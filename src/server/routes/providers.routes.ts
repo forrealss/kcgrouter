@@ -4,7 +4,7 @@ import {
   retrieveUserInfo,
 } from "../providers/antigravity/oauth";
 import { getDefaultModels } from "../providers/registry";
-import type { RetryConfig } from "../providers/retry";
+import { classifyError, type RetryConfig } from "../providers/retry";
 import {
   createOAuthLoginSession,
   getOAuthLoginSession,
@@ -443,12 +443,13 @@ export const providersRoutes: Record<string, RouteHandler> = {
     if (
       provider.transport !== "qoder" &&
       provider.transport !== "openai" &&
-      provider.transport !== "mimo"
+      provider.transport !== "mimo" &&
+      provider.transport !== "command-code"
     ) {
       return Response.json(
         {
           error:
-            "Model fetching is only supported for OpenAI-compatible, Mimo, and Qoder providers",
+            "Model fetching is only supported for OpenAI-compatible, Mimo, Qoder, and Command Code providers",
         },
         { status: 400 },
       );
@@ -458,7 +459,8 @@ export const providersRoutes: Record<string, RouteHandler> = {
     const account = accounts.find((a) =>
       ProviderRegistry.isAccountAvailable(a),
     );
-    if (!account) {
+    // The Command Code catalog is public, so it needs no connection.
+    if (!account && provider.transport !== "command-code") {
       return Response.json(
         {
           error: "Add an available connection before fetching models",
@@ -468,22 +470,27 @@ export const providersRoutes: Record<string, RouteHandler> = {
     }
 
     try {
-      const credential = ProviderRegistry.getDecryptedCredential(account.id);
-      const candidates =
-        provider.transport === "qoder"
-          ? await ModelRegistry.previewQoderModels(
-              providerId,
-              credential.apiKey,
-            )
-          : await ModelRegistry.previewOpenAIModels(
-              providerId,
-              provider.baseUrl,
-              credential.apiKey,
-            );
+      let candidates: ModelRegistry.ModelCandidate[];
+      if (!account || provider.transport === "command-code") {
+        candidates = await ModelRegistry.previewCommandCodeModels(
+          providerId,
+          provider.baseUrl,
+        );
+      } else {
+        const { apiKey } = ProviderRegistry.getDecryptedCredential(account.id);
+        candidates =
+          provider.transport === "qoder"
+            ? await ModelRegistry.previewQoderModels(providerId, apiKey)
+            : await ModelRegistry.previewOpenAIModels(
+                providerId,
+                provider.baseUrl,
+                apiKey,
+              );
+      }
       RequestLog.record({
         type: "admin",
         source: "admin",
-        providerAccountId: account.id,
+        providerAccountId: account?.id ?? null,
         comboId: null,
         model: null,
         sourceFormat: null,
@@ -661,7 +668,11 @@ export const providersRoutes: Record<string, RouteHandler> = {
       const message =
         err instanceof Error ? err.message : "Test connection failed";
       if (ProviderRegistry.getAccount(accountId)) {
-        ProviderRegistry.recordAccountError(accountId, message);
+        ProviderRegistry.recordAccountError(
+          accountId,
+          message,
+          classifyError(err),
+        );
       }
       RequestLog.record({
         type: "error",
@@ -687,6 +698,7 @@ export const providersRoutes: Record<string, RouteHandler> = {
         ProviderRegistry.recordAccountError(
           accountId,
           result.error ?? "Test connection failed",
+          result.errorKind,
         );
       }
     }
@@ -730,7 +742,11 @@ export const providersRoutes: Record<string, RouteHandler> = {
     } catch (err) {
       const message = err instanceof Error ? err.message : "Test model failed";
       if (ProviderRegistry.getAccount(body.accountId)) {
-        ProviderRegistry.recordAccountError(body.accountId, message);
+        ProviderRegistry.recordAccountError(
+          body.accountId,
+          message,
+          classifyError(err),
+        );
       }
       RequestLog.record({
         type: "error",
@@ -756,6 +772,7 @@ export const providersRoutes: Record<string, RouteHandler> = {
         ProviderRegistry.recordAccountError(
           body.accountId,
           result.error ?? "Test model failed",
+          result.errorKind,
         );
       }
     }

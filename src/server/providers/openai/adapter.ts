@@ -1,134 +1,25 @@
-import { fetchJson, parseToolArguments } from "../helpers";
-import { carryRetryMeta, fetchWithRetry, providerError } from "../retry";
+import { buildOpenAIMessages, fetchJson } from "../helpers";
+import {
+  buildChatTools,
+  chatToolChoice,
+  createChatStream,
+  parseChatResponse,
+} from "../openai-chat";
+import {
+  carryRetryMeta,
+  fetchWithRetry,
+  inBandError,
+  LONG_REQUEST_TIMEOUT_MS,
+  providerError,
+} from "../retry";
 import type {
-  CanonicalContentPart,
   CanonicalRequest,
   CanonicalResponse,
   CanonicalStreamChunk,
   ProviderAdapter,
 } from "../types";
 
-function buildOpenAIMessages(req: CanonicalRequest): unknown[] {
-  return req.messages.map((m) => {
-    const msg: Record<string, unknown> = { role: m.role };
-
-    const textParts = m.content.filter((p) => p.type === "text");
-    const toolCalls = m.content.filter((p) => p.type === "tool_call");
-    const toolResults = m.content.filter((p) => p.type === "tool_result");
-
-    if (textParts.length > 0) {
-      msg.content = textParts
-        .map((p) => (p as { type: "text"; text: string }).text)
-        .join("\n");
-    }
-
-    if (toolCalls.length > 0) {
-      msg.tool_calls = toolCalls.map((p) => {
-        const tc = p as {
-          type: "tool_call";
-          id: string;
-          name: string;
-          arguments: unknown;
-        };
-        return {
-          id: tc.id,
-          type: "function",
-          function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
-        };
-      });
-    }
-
-    if (toolResults.length > 0) {
-      const tr = toolResults[0] as {
-        type: "tool_result";
-        toolCallId: string;
-        content: string;
-      };
-      msg.role = "tool";
-      msg.tool_call_id = tr.toolCallId;
-      msg.content = tr.content;
-    }
-
-    if (m.toolCallId && m.role !== "tool") {
-      msg.tool_call_id = m.toolCallId;
-    }
-
-    return msg;
-  });
-}
-
-function parseOpenAIResponse(data: unknown): CanonicalResponse {
-  const res = data as {
-    choices: {
-      message: { role: string; content?: string; tool_calls?: unknown[] };
-      finish_reason: string;
-    }[];
-    usage?: { prompt_tokens: number; completion_tokens: number };
-  };
-
-  const choice = res.choices[0];
-  if (!choice) {
-    return {
-      message: { role: "assistant", content: [] },
-      usage: {
-        inputTokens: res.usage?.prompt_tokens ?? 0,
-        outputTokens: res.usage?.completion_tokens ?? 0,
-      },
-      finishReason: "stop",
-    };
-  }
-
-  const parts: CanonicalContentPart[] = [];
-
-  if (choice.message.content) {
-    parts.push({ type: "text", text: choice.message.content });
-  }
-
-  if (choice.message.tool_calls) {
-    for (const tc of choice.message.tool_calls) {
-      const t = tc as {
-        id: string;
-        function: { name: string; arguments: string };
-      };
-      parts.push({
-        type: "tool_call",
-        id: t.id,
-        name: t.function.name,
-        arguments: parseToolArguments(t.function.arguments),
-      });
-    }
-  }
-
-  const finishMap: Record<string, CanonicalResponse["finishReason"]> = {
-    stop: "stop",
-    length: "length",
-    tool_calls: "tool_call",
-    content_filter: "error",
-  };
-
-  return {
-    message: { role: "assistant", content: parts },
-    usage: {
-      inputTokens: res.usage?.prompt_tokens ?? 0,
-      outputTokens: res.usage?.completion_tokens ?? 0,
-    },
-    finishReason: finishMap[choice.finish_reason] ?? "stop",
-  };
-}
-
-function buildToolsParam(
-  req: CanonicalRequest,
-): Record<string, unknown>[] | undefined {
-  if (!req.tools || req.tools.length === 0) return undefined;
-  return req.tools.map((t) => ({
-    type: "function",
-    function: {
-      name: t.name,
-      description: t.description,
-      parameters: t.parameters,
-    },
-  }));
-}
+const toError = (error: unknown) => inBandError("OpenAI", error);
 
 const DEFAULT_BASE_URL = "https://api.openai.com/v1";
 
@@ -143,156 +34,100 @@ function headers(apiKey: string): Record<string, string> {
   };
 }
 
-const FINISH_MAP: Record<string, CanonicalResponse["finishReason"]> = {
-  stop: "stop",
-  length: "length",
-  tool_calls: "tool_call",
-  content_filter: "error",
-};
+// --- Request body ---
 
-function createUpstreamSSEParseTransform(): TransformStream<
-  Uint8Array,
-  CanonicalStreamChunk
-> {
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let done = false;
-  // Streaming tool calls: only the first chunk for a given index carries `id`
-  // and `function.name`; later argument fragments carry just `index`. Track
-  // the id per index so delta chunks can be correlated back to their start.
-  const idByIndex = new Map<number, string>();
+/** api.openai.com and its regional hosts (eu.api.openai.com, ...). */
+function isOfficialHost(url: string): boolean {
+  return /(^|\.)api\.openai\.com$/i.test(new URL(url).hostname);
+}
 
-  function processToolCalls(
-    toolCalls: Array<{
-      index?: number;
-      id?: string;
-      type?: string;
-      function?: { name?: string; arguments?: string };
-    }>,
-    controller: TransformStreamDefaultController<CanonicalStreamChunk>,
-  ) {
-    for (const tc of toolCalls) {
-      const idx = tc.index ?? 0;
+const REASONING_MODEL = /^(o\d|gpt-[56])/;
 
-      if (tc.id && tc.function?.name && !idByIndex.has(idx)) {
-        idByIndex.set(idx, tc.id);
-        controller.enqueue({
-          toolCallStart: { toolCallId: tc.id, toolName: tc.function.name },
-        });
-      }
+/** Chat Completions only runs tools on these with reasoning turned off. */
+const TOOLS_NEED_NO_REASONING = /^gpt-(5\.[4-6]|6-(sol|luna))(-|$)/;
 
-      // Continuation chunks carry an empty-string id (not undefined), so `||`
-      // is required here — `??` would keep "" and lose the fragment.
-      const resolvedId = tc.id || idByIndex.get(idx);
-      if (resolvedId && tc.function?.arguments) {
-        controller.enqueue({
-          toolCallDelta: {
-            toolCallId: resolvedId,
-            arguments: tc.function.arguments,
-          },
-        });
-      }
-    }
+/** Models that accept `reasoning_effort: "none"`. */
+const ACCEPTS_NONE = /^gpt-(5\.[1-6]|6-(sol|luna)|6\.1-terra)(-|$)/;
+
+const DEFAULTS_TO_NONE = /^gpt-5\.[1-4](-|$)/;
+
+/** Fits the client's effort to what the model takes on Chat Completions. */
+function clampEffort(
+  model: string,
+  effort: string | undefined,
+): string | undefined {
+  switch (effort) {
+    case "low":
+    case "medium":
+    case "high":
+      return effort;
+    case "xhigh":
+    case "max": // Responses API only
+      return /^(o\d|gpt-5(\.1)?(-|$))/.test(model) ? "high" : "xhigh";
+    case "minimal":
+      return /^gpt-5(-|$)/.test(model) ? effort : "low";
+    case "none":
+      return ACCEPTS_NONE.test(model) ? effort : "low";
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Sampling, limit and effort fields. OpenAI's current models reject a field or
+ * combination they do not support, while other hosts on this transport may only
+ * know the older names, so the model rules apply to OpenAI's own API only.
+ */
+function modelParams(
+  req: CanonicalRequest,
+  model: string,
+  official: boolean,
+): Record<string, unknown> {
+  if (!official) {
+    // reasoning_effort is left out: many compatible servers reject it, and
+    // some clients attach an effort to every request.
+    return {
+      max_tokens: req.maxTokens,
+      temperature: req.temperature,
+      stop: req.stop,
+    };
   }
 
-  function parseLine(
-    data: string,
-    controller: TransformStreamDefaultController<CanonicalStreamChunk>,
-  ) {
-    const parsed = JSON.parse(data) as Record<string, unknown>;
-    const choices = parsed.choices as
-      | Array<Record<string, unknown>>
-      | undefined;
-    const delta = choices?.[0]?.delta as Record<string, unknown> | undefined;
-    const finish = choices?.[0]?.finish_reason as string | undefined;
-
-    if (delta?.content) {
-      // Forward streamed content verbatim. Trimming/normalizing per-chunk
-      // collapses the whitespace that separates tokens (chunks are often a
-      // single word or a lone space), which fuses words together downstream.
-      controller.enqueue({ delta: delta.content as string });
-    }
-
-    if (delta?.reasoning_content) {
-      controller.enqueue({ reasoning: delta.reasoning_content as string });
-    }
-
-    if (delta?.tool_calls && Array.isArray(delta.tool_calls)) {
-      processToolCalls(
-        delta.tool_calls as Array<{
-          index?: number;
-          id?: string;
-          type?: string;
-          function?: { name?: string; arguments?: string };
-        }>,
-        controller,
-      );
-    }
-
-    if (finish) {
-      controller.enqueue({
-        delta: "",
-        finishReason: FINISH_MAP[finish] ?? "stop",
-      });
-    }
-
-    if (parsed.usage) {
-      const u = parsed.usage as {
-        prompt_tokens: number;
-        completion_tokens: number;
-      };
-      controller.enqueue({
-        delta: "",
-        usage: {
-          inputTokens: u.prompt_tokens,
-          outputTokens: u.completion_tokens,
-        },
-      });
-    }
+  const limit = { max_completion_tokens: req.maxTokens };
+  const sampling = { temperature: req.temperature };
+  if (!REASONING_MODEL.test(model)) {
+    return { ...limit, ...sampling, stop: req.stop };
   }
 
-  return new TransformStream<Uint8Array, CanonicalStreamChunk>({
-    transform(chunk, controller) {
-      if (done) return;
-      buffer += decoder.decode(chunk, { stream: true });
+  const effort =
+    req.tools?.length && TOOLS_NEED_NO_REASONING.test(model)
+      ? "none"
+      : clampEffort(model, req.reasoningEffort);
+  const reasons = effort ? effort !== "none" : !DEFAULTS_TO_NONE.test(model);
+  // Stop sequences are not supported by reasoning models.
+  return {
+    ...limit,
+    ...(reasons ? {} : sampling),
+    reasoning_effort: effort,
+  };
+}
 
-      let nlIndex = buffer.indexOf("\n");
-      while (nlIndex !== -1) {
-        const line = buffer.slice(0, nlIndex).trim();
-        buffer = buffer.slice(nlIndex + 1);
-        nlIndex = buffer.indexOf("\n");
-
-        if (!line) continue;
-        if (!line.startsWith("data:")) continue;
-
-        const data = line.slice(5).trim();
-        if (data === "[DONE]") {
-          done = true;
-          return;
-        }
-
-        try {
-          parseLine(data, controller);
-        } catch {
-          // skip malformed lines
-        }
-      }
-    },
-
-    flush(controller) {
-      const remaining = buffer.trim();
-      if (remaining?.startsWith("data:")) {
-        const data = remaining.slice(5).trim();
-        if (data !== "[DONE]") {
-          try {
-            parseLine(data, controller);
-          } catch {
-            // skip
-          }
-        }
-      }
-    },
-  });
+function buildBody(
+  req: CanonicalRequest,
+  model: string,
+  url: string,
+  stream: boolean,
+): Record<string, unknown> {
+  const tools = buildChatTools(req);
+  return {
+    model,
+    messages: buildOpenAIMessages(req),
+    ...modelParams(req, model, isOfficialHost(url)),
+    stream,
+    ...(stream ? { stream_options: { include_usage: true } } : {}),
+    tools,
+    tool_choice: tools && chatToolChoice(req.toolChoice),
+  };
 }
 
 export const openaiAdapter: ProviderAdapter = {
@@ -306,24 +141,15 @@ export const openaiAdapter: ProviderAdapter = {
     opts,
   ): Promise<CanonicalResponse> {
     const url = buildUrl(baseUrl ?? DEFAULT_BASE_URL);
-    const body = {
-      model,
-      messages: buildOpenAIMessages(req),
-      max_tokens: req.maxTokens,
-      temperature: req.temperature,
-      stream: false,
-      ...(buildToolsParam(req) ? { tools: buildToolsParam(req) } : {}),
-    };
-
     const data = await fetchJson(
       url,
       headers(credential.apiKey),
-      body,
+      buildBody(req, model, url, false),
       "OpenAI",
-      opts,
+      { ...opts, timeoutMs: LONG_REQUEST_TIMEOUT_MS },
     );
     // Carry retry metadata from the raw payload onto the parsed response.
-    return carryRetryMeta(parseOpenAIResponse(data), data);
+    return carryRetryMeta(parseChatResponse(data, toError), data);
   },
 
   async sendStream(
@@ -334,22 +160,12 @@ export const openaiAdapter: ProviderAdapter = {
     opts,
   ): Promise<ReadableStream<CanonicalStreamChunk>> {
     const url = buildUrl(baseUrl ?? DEFAULT_BASE_URL);
-    const body = {
-      model,
-      messages: buildOpenAIMessages(req),
-      max_tokens: req.maxTokens,
-      temperature: req.temperature,
-      stream: true,
-      stream_options: { include_usage: true },
-      ...(buildToolsParam(req) ? { tools: buildToolsParam(req) } : {}),
-    };
-
     const res = await fetchWithRetry(
       url,
       {
         method: "POST",
-        headers: headers(credential.apiKey),
-        body: JSON.stringify(body),
+        headers: { ...headers(credential.apiKey), ...opts?.headers },
+        body: JSON.stringify(buildBody(req, model, url, true)),
       },
       { providerName: "OpenAI", retry: opts?.retry },
     );
@@ -363,9 +179,6 @@ export const openaiAdapter: ProviderAdapter = {
       throw new Error(`OpenAI API returned no body`);
     }
 
-    return carryRetryMeta(
-      res.body.pipeThrough(createUpstreamSSEParseTransform()),
-      res,
-    );
+    return carryRetryMeta(createChatStream(res, toError), res);
   },
 };

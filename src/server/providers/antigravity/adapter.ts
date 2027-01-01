@@ -1,19 +1,34 @@
-import { createSSEStream } from "../helpers";
-import { carryRetryMeta, fetchWithRetry, providerError } from "../retry";
+import {
+  createGeminiContext,
+  createGeminiStream,
+  type GeminiContext,
+  type GeminiResponse,
+  parseGeminiResponse,
+} from "../gemini/shared";
+import { fetchJson } from "../helpers";
+import {
+  carryRetryMeta,
+  fetchWithRetry,
+  LONG_REQUEST_TIMEOUT_MS,
+  ProviderError,
+  providerError,
+} from "../retry";
 import type {
+  AdapterCredential,
+  CanonicalRequest,
   CanonicalResponse,
   CanonicalStreamChunk,
   ProviderAdapter,
 } from "../types";
-import { antigravityConfig } from "./config";
+import { ANTIGRAVITY_USER_AGENT, antigravityConfig } from "./config";
+import { resolveWireModel } from "./models";
 import type { AntigravityCredential } from "./oauth";
 import { buildAntigravityPayload } from "./payload";
-import { storeThoughtSignature } from "./thought-signature";
 
 const PROVIDER_NAME = "Antigravity";
 
-function buildUrl(baseUrl: string, stream: boolean): string {
-  const base = baseUrl.replace(/\/+$/, "");
+function buildUrl(baseUrl: string | undefined, stream: boolean): string {
+  const base = (baseUrl ?? antigravityConfig.baseUrl).replace(/\/+$/, "");
   const action = stream
     ? "v1internal:streamGenerateContent?alt=sse"
     : "v1internal:generateContent";
@@ -24,110 +39,46 @@ function buildHeaders(accessToken: string): Record<string, string> {
   return {
     "Content-Type": "application/json",
     Authorization: `Bearer ${accessToken}`,
-    "User-Agent":
-      antigravityConfig.defaultHeaders?.["User-Agent"] ??
-      "antigravity/ide/2.11.0 darwin/arm64",
+    "User-Agent": ANTIGRAVITY_USER_AGENT,
   };
 }
 
-// --- Response parsing (shared by send and sendStream) ---
-
-interface GeminiPart {
-  text?: string;
-  thought?: boolean;
-  thoughtSignature?: string;
-  functionCall?: { name?: string; args?: unknown };
-}
-
-interface GeminiResponseShape {
-  response?: {
-    candidates?: {
-      content?: { parts?: GeminiPart[] };
-      finishReason?: string;
-    }[];
-    usageMetadata?: {
-      promptTokenCount?: number;
-      candidatesTokenCount?: number;
-    };
-  };
-  candidates?: {
-    content?: { parts?: GeminiPart[] };
-    finishReason?: string;
-  }[];
-  usageMetadata?: {
-    promptTokenCount?: number;
-    candidatesTokenCount?: number;
-  };
+function buildRequest(
+  req: CanonicalRequest,
+  credential: AdapterCredential,
+  model: string,
+): { ctx: GeminiContext; body: Record<string, unknown> } {
+  const { projectId } = credential as AntigravityCredential;
+  if (!projectId) {
+    // Google answers a project the account does not own with a bare 429, so
+    // never invent one. "auth": only this account is affected.
+    throw new ProviderError(
+      PROVIDER_NAME,
+      422,
+      "Missing Google projectId: sign in to Antigravity once with this account, then reconnect it",
+      null,
+      0,
+      "auth",
+    );
+  }
+  const ctx = createGeminiContext(
+    PROVIDER_NAME,
+    req,
+    credential,
+    resolveWireModel(model),
+  );
+  return { ctx, body: buildAntigravityPayload(req, model, ctx, projectId) };
 }
 
 /**
  * Cloud Code wraps the Gemini response in a `response` field, but tolerate a
  * bare Gemini body too — the two shapes differ between API versions.
  */
-function unwrap(data: GeminiResponseShape): {
-  candidates?: GeminiResponseShape["candidates"];
-  usageMetadata?: GeminiResponseShape["usageMetadata"];
-} {
+function unwrap(
+  data: GeminiResponse & { response?: GeminiResponse },
+): GeminiResponse {
   return data.response ?? data;
 }
-
-const FINISH_MAP: Record<string, CanonicalResponse["finishReason"]> = {
-  STOP: "stop",
-  MAX_TOKENS: "length",
-  SAFETY: "error",
-  RECITATION: "error",
-};
-
-function parseResponse(
-  data: GeminiResponseShape,
-  sessionKey: string,
-): CanonicalResponse {
-  const { candidates, usageMetadata } = unwrap(data);
-  const candidate = candidates?.[0];
-  const parts: CanonicalResponse["message"]["content"] = [];
-  let functionCallCounter = 0;
-
-  if (candidate?.content?.parts) {
-    for (const p of candidate.content.parts) {
-      if (p.thought) continue;
-      if (p.text) {
-        parts.push({ type: "text", text: p.text });
-      } else if (p.functionCall?.name) {
-        const toolCallId = `fc_${Date.now()}_${functionCallCounter++}`;
-        if (p.thoughtSignature) {
-          storeThoughtSignature(toolCallId, p.thoughtSignature, sessionKey);
-        }
-        parts.push({
-          type: "tool_call",
-          id: toolCallId,
-          name: p.functionCall.name,
-          arguments: p.functionCall.args ?? {},
-          ...(p.thoughtSignature
-            ? { thoughtSignature: p.thoughtSignature }
-            : {}),
-        });
-      }
-    }
-  }
-
-  return {
-    message: { role: "assistant", content: parts },
-    usage: {
-      inputTokens: usageMetadata?.promptTokenCount ?? 0,
-      outputTokens: usageMetadata?.candidatesTokenCount ?? 0,
-    },
-    finishReason: FINISH_MAP[candidate?.finishReason ?? "STOP"] ?? "stop",
-  };
-}
-
-const STREAM_FINISH_MAP: Record<string, "stop" | "length"> = {
-  STOP: "stop",
-  MAX_TOKENS: "length",
-};
-
-// --- Adapter ---
-
-const DEFAULT_BASE_URL = antigravityConfig.baseUrl;
 
 export const antigravityAdapter: ProviderAdapter = {
   transport: "antigravity",
@@ -139,31 +90,15 @@ export const antigravityAdapter: ProviderAdapter = {
     baseUrl,
     opts,
   ): Promise<CanonicalResponse> {
-    const cred = credential as AntigravityCredential;
-    const base = baseUrl ?? DEFAULT_BASE_URL;
-    const body = buildAntigravityPayload(req, model, {
-      projectId: cred.projectId,
-      sessionKey: cred.accountId ?? cred.apiKey,
-    });
-
-    const res = await fetchWithRetry(
-      buildUrl(base, false),
-      {
-        method: "POST",
-        headers: buildHeaders(cred.apiKey),
-        body: JSON.stringify(body),
-      },
-      { providerName: PROVIDER_NAME, retry: opts?.retry },
-    );
-
-    if (!res.ok) {
-      const text = await res.text();
-      throw providerError(PROVIDER_NAME, res, text);
-    }
-
-    const sessionKey = cred.accountId ?? cred.apiKey;
-    const data = (await res.json()) as GeminiResponseShape;
-    return carryRetryMeta(parseResponse(data, sessionKey), data);
+    const { ctx, body } = buildRequest(req, credential, model);
+    const data = (await fetchJson(
+      buildUrl(baseUrl, false),
+      buildHeaders(credential.apiKey),
+      body,
+      PROVIDER_NAME,
+      { ...opts, timeoutMs: LONG_REQUEST_TIMEOUT_MS },
+    )) as GeminiResponse;
+    return carryRetryMeta(parseGeminiResponse(unwrap(data), ctx), data);
   },
 
   async sendStream(
@@ -173,88 +108,20 @@ export const antigravityAdapter: ProviderAdapter = {
     baseUrl,
     opts,
   ): Promise<ReadableStream<CanonicalStreamChunk>> {
-    const cred = credential as AntigravityCredential;
-    const base = baseUrl ?? DEFAULT_BASE_URL;
-    const body = buildAntigravityPayload(req, model, {
-      projectId: cred.projectId,
-      sessionKey: cred.accountId ?? cred.apiKey,
-    });
-
+    const { ctx, body } = buildRequest(req, credential, model);
     const res = await fetchWithRetry(
-      buildUrl(base, true),
+      buildUrl(baseUrl, true),
       {
         method: "POST",
-        headers: buildHeaders(cred.apiKey),
+        headers: buildHeaders(credential.apiKey),
         body: JSON.stringify(body),
       },
       { providerName: PROVIDER_NAME, retry: opts?.retry },
     );
 
     if (!res.ok) {
-      const text = await res.text();
-      throw providerError(PROVIDER_NAME, res, text);
+      throw providerError(PROVIDER_NAME, res, await res.text());
     }
-
-    const sessionKey = cred.accountId ?? cred.apiKey;
-    let functionCallCounter = 0;
-
-    return carryRetryMeta(
-      createSSEStream(res, (parsed, controller) => {
-        const { candidates, usageMetadata } = unwrap(
-          parsed as unknown as GeminiResponseShape,
-        );
-        const candidate = candidates?.[0];
-        const parts = candidate?.content?.parts ?? [];
-
-        for (const part of parts) {
-          if (part.thought === true) {
-            if (part.text) controller.enqueue({ reasoning: part.text });
-            continue;
-          }
-          if (typeof part.text === "string" && part.text) {
-            controller.enqueue({ delta: part.text });
-          }
-          if (part.functionCall?.name) {
-            const toolCallId = `fc_${Date.now()}_${functionCallCounter++}`;
-            const thoughtSignature = part.thoughtSignature;
-            if (thoughtSignature) {
-              storeThoughtSignature(toolCallId, thoughtSignature, sessionKey);
-            }
-            controller.enqueue({
-              toolCallStart: {
-                toolCallId,
-                toolName: part.functionCall.name,
-                ...(thoughtSignature ? { thoughtSignature } : {}),
-              },
-            });
-            controller.enqueue({
-              toolCallDelta: {
-                toolCallId,
-                arguments: JSON.stringify(part.functionCall.args ?? {}),
-              },
-            });
-          }
-        }
-
-        if (candidate?.finishReason) {
-          controller.enqueue({
-            delta: "",
-            finishReason:
-              STREAM_FINISH_MAP[candidate.finishReason as string] ?? "stop",
-          });
-        }
-
-        if (usageMetadata) {
-          controller.enqueue({
-            delta: "",
-            usage: {
-              inputTokens: usageMetadata.promptTokenCount ?? 0,
-              outputTokens: usageMetadata.candidatesTokenCount ?? 0,
-            },
-          });
-        }
-      }),
-      res,
-    );
+    return carryRetryMeta(createGeminiStream(res, ctx, unwrap), res);
   },
 };

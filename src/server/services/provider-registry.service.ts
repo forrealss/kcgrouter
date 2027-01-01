@@ -7,14 +7,14 @@ import type {
   ProviderRow,
   ProviderTransport,
 } from "../../db/schema";
-import type { RetryConfig } from "../providers/retry";
+import type { ErrorKind, RetryConfig } from "../providers/retry";
+import type { AdapterCredential } from "../providers/types";
 import {
   parseOAuthBlob,
   serializeOAuthBlob,
 } from "./antigravity-oauth.service";
 import { decrypt, encrypt } from "./crypto.service";
 import * as EventBus from "./event-bus";
-import type { ErrorKind } from "./quota-tracker.service";
 
 const VALID_TRANSPORTS: ProviderTransport[] = [
   "openai",
@@ -106,7 +106,7 @@ const COOLDOWN_CONFIG = {
  * — never let the cooldown be shorter than what the upstream asked for.
  */
 export function computeCooldownMs(
-  kind: ErrorKind,
+  kind: Exclude<ErrorKind, "request">,
   backoffLevel: number,
   minCooldownMs?: number,
 ): { cooldownMs: number; newBackoffLevel: number } {
@@ -677,6 +677,9 @@ export function listAccounts(providerId: string): ProviderAccount[] {
  * The cooldown (and backoff level for rate limits) is computed from the error
  * kind; `minCooldownMs` (e.g. an upstream `Retry-After` hint) is honored as a
  * floor. Once the cooldown expires the account is usable again automatically.
+ *
+ * A `request` error says nothing about the account (bad parameter, unknown
+ * model, context overflow), so it is ignored here.
  */
 export function recordAccountError(
   accountId: string,
@@ -684,6 +687,7 @@ export function recordAccountError(
   errorKind: ErrorKind = "server_error",
   minCooldownMs?: number,
 ): void {
+  if (errorKind === "request") return;
   const now = new Date().toISOString();
   const current = get<{ backoff_level: number }>(
     "SELECT backoff_level FROM provider_accounts WHERE id = ?",
@@ -733,7 +737,7 @@ export function recordAccountSuccess(accountId: string): void {
 
 export function getDecryptedCredential(
   accountId: string,
-): { apiKey: string } & Record<string, unknown> {
+): AdapterCredential & Record<string, unknown> {
   const row = get<ProviderAccountRow>(
     "SELECT * FROM provider_accounts WHERE id = ?",
     accountId,
@@ -744,6 +748,7 @@ export function getDecryptedCredential(
   const oauth = parseOAuthBlob(row.oauth_enc);
   return {
     apiKey,
+    accountId,
     projectId: oauth?.projectId,
     email: oauth?.email,
   };

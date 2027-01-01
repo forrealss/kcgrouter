@@ -113,17 +113,87 @@ describe("antigravity-oauth.service", () => {
     const cred = await ensureFreshAccessToken(oauthAccountId);
     expect(cred?.apiKey).toBe("at_1");
     expect(cred?.projectId).toBe("proj-9");
+    expect(cred?.accountId).toBe(oauthAccountId);
     expect(refreshCallCount).toBe(1);
 
     // A second call within the fresh window must NOT hit the token endpoint again.
     const again = await ensureFreshAccessToken(oauthAccountId);
     expect(again?.apiKey).toBe("at_1");
+    expect(again?.accountId).toBe(oauthAccountId);
     expect(refreshCallCount).toBe(1);
   });
 
   test("ensureFreshAccessToken passes plain apikey accounts through", async () => {
     const cred = await ensureFreshAccessToken(apiKeyAccountId);
-    expect(cred?.apiKey).toBe("sk_plain");
+    expect(cred).toEqual({ apiKey: "sk_plain", accountId: apiKeyAccountId });
+  });
+
+  test("concurrent callers share one refresh and all get the accountId", async () => {
+    run(
+      "UPDATE provider_accounts SET oauth_expires_at = ? WHERE id = ?",
+      new Date(Date.now() + 60_000).toISOString(),
+      oauthAccountId,
+    );
+    mockTokenEndpoint();
+    refreshCallCount = 10;
+
+    const creds = await Promise.all([
+      ensureFreshAccessToken(oauthAccountId),
+      ensureFreshAccessToken(oauthAccountId),
+    ]);
+    expect(refreshCallCount).toBe(11);
+    for (const cred of creds) {
+      expect(cred).toEqual({
+        apiKey: "at_11",
+        accountId: oauthAccountId,
+        projectId: "proj-9",
+      });
+    }
+  });
+
+  describe("missing project", () => {
+    let projectCalls = 0;
+    const addAccountWithoutProject = () =>
+      addAccount(providerId, {
+        label: "no project",
+        apiKey: "tok",
+        oauth: { refreshToken: "rt_2", expiresIn: 3600 },
+      }).id;
+    const stubProject = (answer: () => Response) => {
+      projectCalls = 0;
+      globalThis.fetch = (async () => {
+        projectCalls += 1;
+        return answer();
+      }) as unknown as typeof fetch;
+    };
+
+    test("is looked up once, then stored", async () => {
+      const id = addAccountWithoutProject();
+      stubProject(() => Response.json({ cloudaicompanionProject: "found" }));
+
+      const creds = await Promise.all([
+        ensureFreshAccessToken(id),
+        ensureFreshAccessToken(id),
+      ]);
+      expect(creds.map((c) => c?.projectId)).toEqual(["found", "found"]);
+      expect((await ensureFreshAccessToken(id))?.projectId).toBe("found");
+      expect(projectCalls).toBe(1);
+
+      const stored = getDecryptedCredential(id);
+      expect(stored.projectId).toBe("found");
+      expect(stored.apiKey).toBe("tok");
+    });
+
+    test("is not looked up again right after a failure", async () => {
+      const id = addAccountWithoutProject();
+      stubProject(() => new Response("down", { status: 503 }));
+
+      const cred = await ensureFreshAccessToken(id);
+      expect(cred?.apiKey).toBe("tok");
+      expect(cred?.projectId).toBeUndefined();
+      await ensureFreshAccessToken(id);
+      expect(projectCalls).toBe(1);
+    });
   });
 
   test("ensureFreshAccessToken returns null for unknown accounts", async () => {

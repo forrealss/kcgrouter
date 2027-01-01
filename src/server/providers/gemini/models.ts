@@ -1,34 +1,25 @@
 import type { ModelInfo } from "../types";
 
+/**
+ * Highest `maxOutputTokens` Gemini answers in one request. Above it Gemini 4
+ * switches to multi-request continuation, which is not supported here.
+ */
+export const GEMINI_MAX_OUTPUT_TOKENS = 65_536;
+
+const model = (id: string, name: string): ModelInfo => ({
+  id,
+  name,
+  contextLength: 1_048_576,
+  maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS,
+});
+
 export const geminiModels: ModelInfo[] = [
-  {
-    id: "gemini-2.5-pro",
-    name: "Gemini 2.5 Pro",
-    contextLength: 1_048_576,
-    maxOutputTokens: 65_536,
-  },
-  {
-    id: "gemini-2.5-flash",
-    name: "Gemini 2.5 Flash",
-    contextLength: 1_048_576,
-    maxOutputTokens: 65_536,
-  },
-  {
-    id: "gemini-2.0-flash",
-    name: "Gemini 2.0 Flash",
-    contextLength: 1_048_576,
-    maxOutputTokens: 8_192,
-  },
-  {
-    id: "gemini-1.5-pro",
-    name: "Gemini 1.5 Pro",
-    contextLength: 2_097_152,
-    maxOutputTokens: 8_192,
-  },
-  {
-    id: "gemini-1.5-flash",
-    name: "Gemini 1.5 Flash",
-    contextLength: 1_048_576,
-    maxOutputTokens: 8_192,
-  },
+  model("gemini-4-carbon", "Gemini 4 Carbon"),
+  model("gemini-4-neon", "Gemini 4 Neon"),
+  model("gemini-helium", "Gemini Helium"),
+  model("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+  model("gemini-3.8-flash", "Gemini 3.8 Flash"),
+  model("gemini-3.6-flash", "Gemini 3.6 Flash"),
+  model("gemini-3.5-flash-lite", "Gemini 3.5 Flash-Lite"),
+  model("gemini-3.1-pro-preview", "Gemini 3.1 Pro (Preview)"),
 ];

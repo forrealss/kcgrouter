@@ -9,62 +9,77 @@ import { createHash } from "node:crypto";
 import type { CanonicalToolDefinition } from "../types";
 import {
   type KiroImage,
+  MAX_TOOL_DESCRIPTION_LENGTH,
   MAX_TOOL_NAME_LENGTH,
   SCHEMA_STRIP_KEYS,
 } from "./types";
 
-/** Recursively drops unsupported schema keys and empty `required` arrays. */
-export function stripSchemaKeys(value: unknown): unknown {
-  if (!value || typeof value !== "object") return value;
-  if (Array.isArray(value)) return value.map(stripSchemaKeys);
+type JsonObject = Record<string, unknown>;
 
-  const cleaned: Record<string, unknown> = {};
-  for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
+export function isPlainObject(value: unknown): value is JsonObject {
+  return !!value && typeof value === "object" && !Array.isArray(value);
+}
+
+/**
+ * Recursively drops unsupported schema keys and empty `required` arrays. Keys
+ * of a `properties` map are parameter names, not keywords, so they are kept.
+ */
+export function stripSchemaKeys(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stripSchemaKeys);
+  if (!isPlainObject(value)) return value;
+
+  const cleaned: JsonObject = {};
+  for (const [key, val] of Object.entries(value)) {
     if (SCHEMA_STRIP_KEYS.has(key)) continue;
     if (key === "required" && Array.isArray(val) && val.length === 0) continue;
-    cleaned[key] = stripSchemaKeys(val);
+    const isNameMap = key === "properties" || key === "patternProperties";
+    cleaned[key] =
+      isNameMap && isPlainObject(val)
+        ? Object.fromEntries(
+            Object.entries(val).map(([name, sub]) => [
+              name,
+              stripSchemaKeys(sub),
+            ]),
+          )
+        : stripSchemaKeys(val);
   }
   return cleaned;
 }
 
 /**
- * Serializes tool-result content for Kiro. An empty string is rejected with
- * 400 "Improperly formed request", so it degrades to a placeholder instead.
+ * Collects the parameters of a root schema, including those declared in its
+ * allOf/oneOf/anyOf branches (Kiro rejects these keywords). A name required by
+ * every oneOf/anyOf branch stays required.
  */
-export function serializeToolResultContent(content: unknown): string {
-  if (typeof content === "string") return content || "(no output)";
-  if (content === null || content === undefined) return "(no output)";
-  if (Array.isArray(content)) {
-    // Block arrays (Anthropic tool_result content): keep text, replace images
-    // with a short placeholder so base64 blobs never leak into the text body.
-    const parts: string[] = [];
-    for (const block of content as Array<Record<string, unknown>>) {
-      if (!block || typeof block !== "object") continue;
-      if (block.type === "text" && typeof block.text === "string") {
-        if (block.text) parts.push(block.text);
-      } else if (block.type === "image" || block.type === "image_url") {
-        parts.push("[image attached]");
-      } else {
-        try {
-          const str = JSON.stringify(block);
-          if (str && str !== "{}") parts.push(str);
-        } catch {
-          // skip unserializable block
+function collectParameters(schema: unknown): {
+  properties: JsonObject;
+  required: Set<unknown>;
+} {
+  const root = isPlainObject(schema) ? schema : {};
+  let properties = isPlainObject(root.properties) ? root.properties : {};
+  const required = new Set<unknown>(
+    Array.isArray(root.required) ? root.required : [],
+  );
+
+  for (const key of ["allOf", "oneOf", "anyOf"]) {
+    const union = root[key];
+    if (!Array.isArray(union)) continue;
+    const branches = union.map(collectParameters);
+    for (const branch of branches) {
+      properties = { ...branch.properties, ...properties };
+      for (const name of branch.required) {
+        if (key === "allOf" || branches.every((b) => b.required.has(name))) {
+          required.add(name);
         }
       }
     }
-    return parts.join("\n") || "(no output)";
   }
-  try {
-    return JSON.stringify(content) || "(no output)";
-  } catch {
-    return "(no output)";
-  }
+  return { properties, required };
 }
 
-/** Only Claude models on Kiro accept image attachments. */
+/** Other models answer 400 IMAGE_FORMAT_UNSUPPORTED or are unconfirmed. */
 export function modelSupportsImages(model: string): boolean {
-  return model.toLowerCase().includes("claude");
+  return /claude|kimi-k3/.test(model);
 }
 
 /**
@@ -79,39 +94,32 @@ export function dataUrlToKiroImage(url: string): KiroImage | null {
   return { format, source: { bytes: match[2] } };
 }
 
-/** Extracts images embedded in Anthropic/OpenAI-style tool_result content blocks. */
-export function extractToolResultImages(content: unknown): KiroImage[] {
-  if (!Array.isArray(content)) return [];
-  const images: KiroImage[] = [];
-  for (const block of content as Array<Record<string, unknown>>) {
-    if (!block || typeof block !== "object") continue;
-    if (block.type === "image") {
-      const src = block.source as
-        | { type?: string; media_type?: string; data?: string }
-        | undefined;
-      if (src?.type === "base64" && src.data) {
-        const img = dataUrlToKiroImage(
-          `data:${src.media_type || "image/jpeg"};base64,${src.data}`,
-        );
-        if (img) images.push(img);
-      }
-    } else if (block.type === "image_url") {
-      const url = (block.image_url as { url?: string } | undefined)?.url;
-      const img = url ? dataUrlToKiroImage(url) : null;
-      if (img) images.push(img);
-    }
-  }
-  return images;
-}
-
 /** Wraps system instructions in Kiro's expected format. */
 export function wrapSystemMessage(content: string): string {
   return `[Context: System instructions]\n\n<system-reminder>\n${content}\n</system-reminder>`;
 }
 
-/** Converts `claude-sonnet-4-5` → `claude-sonnet-4.5` (dash to dot for version). */
+/**
+ * Kiro only accepts lowercase, undated ids with a dotted version:
+ * `claude-sonnet-4-5-20250929` becomes `claude-sonnet-4.5`.
+ */
 export function normalizeModelId(model: string): string {
-  return model.replace(/-(\d)-(\d)/g, ".$1.$2");
+  let id = model.toLowerCase();
+  if (id.startsWith("claude-")) id = id.replace(/-\d{8}$/, "");
+  return id.replace(
+    /^(claude-(?:opus|sonnet|haiku|fable)-\d+)-(\d{1,2})$/,
+    "$1.$2",
+  );
+}
+
+/**
+ * Kiro rejects tool names longer than 64 chars. Truncated with a hash, so the
+ * same tool always maps to the same wire name.
+ */
+export function toKiroToolName(name: string): string {
+  if (name.length <= MAX_TOOL_NAME_LENGTH) return name;
+  const hash = createHash("sha256").update(name).digest("hex").slice(0, 7);
+  return `${name.slice(0, 56)}_${hash}`;
 }
 
 /** Converts CanonicalToolDefinitions to Kiro's wire format. */
@@ -119,27 +127,24 @@ export function convertTools(
   tools: CanonicalToolDefinition[],
 ): Record<string, unknown>[] {
   return tools.map((t) => {
-    // Kiro rejects tool names longer than 64 chars; hash-truncate to stay
-    // deterministic so the same tool always maps to the same wire name.
-    let name = t.name;
-    if (name.length > MAX_TOOL_NAME_LENGTH) {
-      const hash = createHash("sha256").update(name).digest("hex").slice(0, 7);
-      name = `${name.slice(0, 56)}_${hash}`;
-    }
-
-    const raw = t.parameters;
-    const schema =
-      raw && typeof raw === "object" && !Array.isArray(raw)
-        ? (stripSchemaKeys(raw) as Record<string, unknown>)
-        : { type: "object", properties: {} };
-
-    // Kiro expects the `required` key to be present on the top-level schema.
-    if (!schema.required) schema.required = [];
+    const { properties, required } = collectParameters(t.parameters);
+    const schema = stripSchemaKeys({
+      ...(isPlainObject(t.parameters) ? t.parameters : {}),
+      type: "object",
+      properties,
+    }) as JsonObject;
+    // Kiro expects the `required` key on the top-level schema, even when empty.
+    schema.required = [...required].filter(
+      (name) => typeof name === "string" && Object.hasOwn(properties, name),
+    );
 
     return {
       toolSpecification: {
-        name,
-        description: t.description || `Tool: ${t.name}`,
+        name: toKiroToolName(t.name),
+        description: (t.description || `Tool: ${t.name}`).slice(
+          0,
+          MAX_TOOL_DESCRIPTION_LENGTH,
+        ),
         inputSchema: { json: schema },
       },
     };

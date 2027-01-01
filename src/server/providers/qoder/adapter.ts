@@ -15,9 +15,15 @@
  *   - The per-model `model_config` block is fetched live from
  *     /algo/api/v2/model/list and cached; sending the wrong block silently
  *     downgrades to a different model upstream.
+ *   - Failures arrive inside an HTTP 200 stream, see errors.ts.
  */
 
-import { carryRetryMeta, fetchWithRetry, providerError } from "../retry";
+import {
+  carryRetryMeta,
+  fetchWithRetry,
+  ProviderError,
+  readRetryMeta,
+} from "../retry";
 import type {
   AdapterRequestOptions,
   CanonicalContentPart,
@@ -33,19 +39,22 @@ import {
 } from "./constants";
 import { buildCosyHeaders } from "./cosy";
 import { qoderEncodeBody } from "./encoding";
+import { QoderError, qoderError } from "./errors";
+import { resolveQoderImages } from "./images";
 import {
   getQoderModelConfig,
+  invalidateQoderJobToken,
   isQoderJobToken,
+  isQoderPat,
+  type ResolvedQoderCredential,
   resolveQoderCredentials,
-  staticModelConfig,
 } from "./model-catalog";
 import { buildQoderRequestBody } from "./payload";
 
 const CHAT_TIMEOUT_MS = 120_000;
 
-function truncate(s: string, n: number): string {
-  return s && s.length > n ? `${s.slice(0, n)}...` : s || "";
-}
+/** Total time one request may wait for a queued model. */
+const MAX_QUEUE_WAIT_MS = 60_000;
 
 function buildChatUrl(accessToken: string): string {
   // Job-token (jt-...) traffic must hit api2.qoder.sh — api3 rejects jt-
@@ -57,91 +66,106 @@ function buildChatUrl(accessToken: string): string {
 }
 
 /**
- * Shared chat execution: resolve credentials, resolve model config, build +
- * encode + sign the payload, POST, and return the raw upstream Response.
+ * Open a chat stream. Rejects with a `ProviderError` when Qoder refuses the
+ * request, also when it does so inside the stream before any output.
  */
-async function executeQoderChat(
+async function openQoderChat(
   req: CanonicalRequest,
   apiKey: string,
   model: string,
   opts?: AdapterRequestOptions,
-): Promise<{ response: Response; qoderKey: string }> {
-  const resolved = await resolveQoderCredentials(apiKey);
-  if (!resolved.userId) {
-    throw new Error(
-      "qoder: could not resolve the Qoder user id for this token; check the token or reconnect the account",
-    );
+): Promise<ReadableStream<CanonicalStreamChunk>> {
+  const creds = await resolveQoderCredentials(apiKey);
+  try {
+    return await sendQoderChat(req, apiKey, creds, model, opts);
+  } catch (err) {
+    const jobTokenRejected =
+      err instanceof QoderError && err.status === 401 && isQoderPat(apiKey);
+    if (!jobTokenRejected) throw err;
+    // The job token died before its expiry; the PAT itself may be fine.
+    invalidateQoderJobToken(apiKey);
+    const renewed = await resolveQoderCredentials(apiKey);
+    return sendQoderChat(req, apiKey, renewed, model, opts);
   }
-  if (!resolved.accessToken) {
-    throw new Error(
-      "qoder: credential is missing an access token; reconnect the account",
-    );
-  }
+}
 
+/** Resolve the model config, build + encode + sign the payload and POST it. */
+async function sendQoderChat(
+  req: CanonicalRequest,
+  apiKey: string,
+  creds: ResolvedQoderCredential,
+  model: string,
+  opts?: AdapterRequestOptions,
+): Promise<ReadableStream<CanonicalStreamChunk>> {
   const qoderKey = String(model || "").replace(/^qoder\//, "");
-  let modelConfig = await getQoderModelConfig(apiKey, qoderKey);
-  if (!modelConfig) {
-    // Last-resort static block for canonical keys when the live catalog is
-    // unreachable — better than failing the request outright.
-    modelConfig = staticModelConfig(qoderKey);
-  }
-  if (!modelConfig) {
-    throw new Error(
-      `qoder: model_config for "${qoderKey}" not yet known (run a model list fetch or check upstream connectivity)`,
-    );
-  }
+  const modelConfig = await getQoderModelConfig(apiKey, qoderKey);
 
   const { payload } = buildQoderRequestBody(
-    req,
+    await resolveQoderImages(req, creds, modelConfig),
     model,
     modelConfig,
-    resolved.userId,
+    creds.userId,
   );
 
   const plainBody = Buffer.from(JSON.stringify(payload), "utf8");
-  const encodedBodyStr = qoderEncodeBody(plainBody);
-  const encodedBodyBuf = Buffer.from(encodedBodyStr, "latin1");
-
-  const url = buildChatUrl(resolved.accessToken);
-  const cosyHeaders = buildCosyHeaders(encodedBodyBuf, url, {
-    userId: resolved.userId,
-    authToken: resolved.accessToken,
-    machineId: resolved.machineId,
-  });
-
+  const body = Buffer.from(qoderEncodeBody(plainBody), "latin1");
+  const url = buildChatUrl(creds.accessToken);
   const modelSource =
     typeof modelConfig.source === "string" ? modelConfig.source : "system";
 
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-    Accept: "text/event-stream",
-    "Cache-Control": "no-cache",
-    "X-Model-Key": qoderKey,
-    "X-Model-Source": modelSource,
-    // gzip triggers signature validation on Qoder's CDN; force identity.
-    "Accept-Encoding": "identity",
-    ...cosyHeaders,
+  const init = {
+    method: "POST",
+    body,
+    // A getter, because fetchWithRetry reads it again for every attempt: Qoder
+    // rejects a signature it has seen before as a duplicate request.
+    get headers(): Record<string, string> {
+      return {
+        "Content-Type": "application/json",
+        Accept: "text/event-stream",
+        "Cache-Control": "no-cache",
+        "X-Model-Key": qoderKey,
+        "X-Model-Source": modelSource,
+        // gzip triggers signature validation on Qoder's CDN; force identity.
+        "Accept-Encoding": "identity",
+        ...buildCosyHeaders(body, url, {
+          ...creds,
+          authToken: creds.accessToken,
+        }),
+      };
+    },
   };
 
-  const response = await fetchWithRetry(
-    url,
-    { method: "POST", headers, body: encodedBodyBuf },
-    { providerName: "Qoder", timeoutMs: CHAT_TIMEOUT_MS, retry: opts?.retry },
-  );
-
-  return { response, qoderKey };
-}
-
-// Qoder errors go through providerError() like every other adapter, so the
-// status code lands on the ProviderError for classification. Only the raw
-// body text is passed — providerError prepends the `Qoder API error <status>: `
-// prefix itself (passing the formatted string would double-prefix it).
-async function throwQoderProviderError(res: Response): Promise<never> {
-  const text = await res
-    .text()
-    .then((body) => body.slice(0, 300))
-    .catch(() => "");
-  throw providerError("Qoder", res, text);
+  let waitedMs = 0;
+  for (;;) {
+    const response = await fetchWithRetry(url, init, {
+      providerName: "Qoder",
+      timeoutMs: CHAT_TIMEOUT_MS,
+      retry: opts?.retry,
+    });
+    try {
+      if (!response.ok) {
+        const text = await response.text().catch(() => "");
+        throw qoderError(response.status, text, readRetryMeta(response));
+      }
+      if (!response.body) throw qoderError(502, "empty response");
+      return carryRetryMeta(await createQoderStream(response.body), response);
+    } catch (err) {
+      const delayMs = err instanceof QoderError ? err.queueDelayMs : null;
+      if (delayMs === null) throw err;
+      if (waitedMs + delayMs > MAX_QUEUE_WAIT_MS) {
+        throw new QoderError(
+          503,
+          `model "${qoderKey}" is queued, retry shortly`,
+          null,
+          0,
+          delayMs,
+        );
+      }
+      // The queue is keyed on the request ids, so replay the same payload.
+      waitedMs += delayMs;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+    }
+  }
 }
 
 // --- SSE envelope → canonical chunks ---
@@ -150,201 +174,197 @@ const FINISH_MAP: Record<string, CanonicalStreamChunk["finishReason"]> = {
   stop: "stop",
   length: "length",
   tool_calls: "tool_call",
-  content_filter: "error",
+  content_filter: "content_filter",
 };
 
-function emitInnerChunk(
-  inner: string,
+interface QoderDelta {
+  content?: unknown;
+  reasoning_content?: unknown;
+  tool_calls?: Array<{
+    index?: number;
+    id?: string;
+    function?: { name?: string; arguments?: string };
+  }>;
+  finish_reason?: string | null;
+}
+
+/** An OpenAI chunk, except that `finish_reason` can sit in three places. */
+interface QoderInnerChunk {
+  choices?: Array<{ delta?: QoderDelta; finish_reason?: string | null }>;
+  finish_reason?: string | null;
+  usage?: {
+    prompt_tokens?: number;
+    completion_tokens?: number;
+    input_tokens?: number;
+    output_tokens?: number;
+  } | null;
+}
+
+function* deltaChunks(
+  delta: QoderDelta | undefined,
   idByIndex: Map<number, string>,
-  controller: ReadableStreamDefaultController<CanonicalStreamChunk>,
-): void {
-  let parsed: Record<string, unknown>;
-  try {
-    parsed = JSON.parse(inner) as Record<string, unknown>;
-  } catch {
-    return;
-  }
-
-  const choices = parsed.choices as
-    | Array<{
-        delta?: Record<string, unknown>;
-        finish_reason?: string;
-      }>
-    | undefined;
-  const delta = choices?.[0]?.delta;
-
+): Generator<CanonicalStreamChunk> {
   if (typeof delta?.content === "string" && delta.content) {
-    controller.enqueue({ delta: delta.content });
+    yield { delta: delta.content };
   }
-
   if (typeof delta?.reasoning_content === "string" && delta.reasoning_content) {
-    controller.enqueue({ reasoning: delta.reasoning_content });
+    yield { reasoning: delta.reasoning_content };
   }
-
-  if (Array.isArray(delta?.tool_calls)) {
-    for (const tc of delta.tool_calls as Array<{
-      index?: number;
-      id?: string;
-      type?: string;
-      function?: { name?: string; arguments?: string };
-    }>) {
-      const idx = tc.index ?? 0;
-      if (tc.id && tc.function?.name && !idByIndex.has(idx)) {
-        idByIndex.set(idx, tc.id);
-        controller.enqueue({
-          toolCallStart: { toolCallId: tc.id, toolName: tc.function.name },
-        });
-      }
-      const resolvedId = tc.id || idByIndex.get(idx);
-      if (resolvedId && tc.function?.arguments) {
-        controller.enqueue({
-          toolCallDelta: {
-            toolCallId: resolvedId,
-            arguments: tc.function.arguments,
-          },
-        });
-      }
+  if (!Array.isArray(delta?.tool_calls)) return;
+  for (const tc of delta.tool_calls) {
+    const idx = tc.index ?? 0;
+    if (tc.id && tc.function?.name && !idByIndex.has(idx)) {
+      idByIndex.set(idx, tc.id);
+      yield {
+        toolCallStart: { toolCallId: tc.id, toolName: tc.function.name },
+      };
+    }
+    const toolCallId = tc.id || idByIndex.get(idx);
+    if (toolCallId && tc.function?.arguments) {
+      yield {
+        toolCallDelta: { toolCallId, arguments: tc.function.arguments },
+      };
     }
   }
+}
 
-  const choice = choices?.[0];
-  if (choice?.finish_reason) {
-    controller.enqueue({
-      delta: "",
-      finishReason: FINISH_MAP[choice.finish_reason] ?? "stop",
-    });
+/** The payload of every `data:` line, including an unterminated last one. */
+async function* readSseData(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): AsyncGenerator<string> {
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    buffer += done ? decoder.decode() : decoder.decode(value, { stream: true });
+    const lines = buffer.split("\n");
+    buffer = done ? "" : (lines.pop() ?? "");
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith("data:")) yield trimmed.slice(5).trimStart();
+    }
+    if (done) return;
   }
+}
 
-  if (parsed.usage) {
-    const u = parsed.usage as {
-      prompt_tokens: number;
-      completion_tokens: number;
-    };
-    controller.enqueue({
-      delta: "",
-      usage: {
-        inputTokens: u.prompt_tokens ?? 0,
-        outputTokens: u.completion_tokens ?? 0,
-      },
-    });
+function parseJson(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
   }
 }
 
 /**
- * Wrap the upstream `{statusCodeValue, body}` SSE envelope into a canonical
- * chunk stream.
- *
- * Each upstream line looks like:
- *   data: {"statusCodeValue":200,"body":"{\"choices\":[{\"delta\":{...}}]}"}
- * The inner body is an OpenAI streaming chunk (or "[DONE]"). Errors become a
- * canonical chunk with an inline message and finishReason "error".
- *
- * Critical: Qoder's SSE often keeps the socket open after the terminal
- * [DONE]/error frame (agent keepalive). On terminal events we cancel the
- * upstream reader and close our stream immediately.
+ * The body of a `{statusCodeValue, body}` envelope: an OpenAI chunk as JSON, or
+ * "[DONE]". Throws when the envelope reports an error.
  */
-function createQoderStream(
-  body: ReadableStream<Uint8Array>,
-): ReadableStream<CanonicalStreamChunk> {
-  const decoder = new TextDecoder();
-  let buffer = "";
-  let doneEmitted = false;
-  const reader = body.getReader();
+function unwrapEnvelope(data: string): string {
+  if (data === "[DONE]") return data;
+  const envelope = parseJson(data) as {
+    statusCodeValue?: unknown;
+    body?: unknown;
+  } | null;
+  const body = envelope?.body ?? "";
+  const inner = typeof body === "string" ? body : JSON.stringify(body);
+  const status = Number(envelope?.statusCodeValue ?? 200);
+  if (status !== 200 && !Number.isNaN(status)) {
+    throw qoderError(status, inner || `upstream status ${status}`);
+  }
+  return inner;
+}
+
+/**
+ * Unwrap Qoder's SSE into canonical chunks. Throws on an error envelope and
+ * when the stream ends before the answer does.
+ *
+ * Critical: Qoder's SSE often keeps the socket open after the terminal frame
+ * (agent keepalive), so stop at [DONE], or once both the finish reason and the
+ * usage (which comes in a later frame) are known.
+ */
+async function* readQoderChunks(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+): AsyncGenerator<CanonicalStreamChunk> {
   const idByIndex = new Map<number, string>();
+  let finished = false;
+  let usageSeen = false;
 
-  const processLine = (
-    line: string,
-    controller: ReadableStreamDefaultController<CanonicalStreamChunk>,
-  ) => {
-    const trimmed = line.replace(/\r$/, "").trim();
-    if (!trimmed) return;
-    if (!trimmed.startsWith("data:")) return;
-    if (doneEmitted) return;
+  try {
+    for await (const data of readSseData(reader)) {
+      const inner = unwrapEnvelope(data);
+      if (inner === "[DONE]") return;
+      const parsed = parseJson(inner) as QoderInnerChunk | null;
+      if (!parsed) continue;
 
-    const data = trimmed.slice(5).trimStart();
-    if (data === "[DONE]") {
-      doneEmitted = true;
-      return;
-    }
+      const choice = parsed.choices?.[0];
+      const reason =
+        choice?.finish_reason ||
+        choice?.delta?.finish_reason ||
+        parsed.finish_reason;
+      if (reason === "error_finish") {
+        throw qoderError(502, String(choice?.delta?.content ?? ""));
+      }
 
-    let envelope: Record<string, unknown>;
-    try {
-      envelope = JSON.parse(data) as Record<string, unknown>;
-    } catch {
-      return;
+      yield* deltaChunks(choice?.delta, idByIndex);
+
+      const u = parsed.usage;
+      const usage = u && {
+        inputTokens: u.prompt_tokens ?? u.input_tokens ?? 0,
+        outputTokens: u.completion_tokens ?? u.output_tokens ?? 0,
+      };
+      const finishReason: CanonicalStreamChunk["finishReason"] =
+        reason && !finished ? (FINISH_MAP[reason] ?? "stop") : undefined;
+      if (usage || finishReason) {
+        yield {
+          delta: "",
+          ...(finishReason && { finishReason }),
+          ...(usage && { usage }),
+        };
+      }
+      finished ||= finishReason !== undefined;
+      usageSeen ||= !!usage;
+      if (finished && usageSeen) return;
     }
-    const statusVal =
-      typeof envelope.statusCodeValue === "number"
-        ? envelope.statusCodeValue
-        : 200;
-    const inner = typeof envelope.body === "string" ? envelope.body : "";
-    if (statusVal !== 200) {
-      const msg = inner || `upstream status ${statusVal}`;
-      controller.enqueue({
-        delta: `\n[qoder error ${statusVal}: ${truncate(msg, 200)}]`,
-        finishReason: "error",
-      });
-      doneEmitted = true;
-      return;
-    }
-    if (!inner) return;
-    if (inner === "[DONE]") {
-      doneEmitted = true;
-      return;
-    }
-    emitInnerChunk(inner, idByIndex, controller);
-  };
+  } catch (err) {
+    // The answer is complete; a connection lost now only costs the usage.
+    if (finished) return;
+    throw err;
+  } finally {
+    reader.cancel().catch(() => {});
+  }
+
+  if (!finished) {
+    throw new ProviderError(
+      "Qoder",
+      502,
+      "the stream ended before the answer was complete",
+      null,
+      0,
+    );
+  }
+}
+
+/**
+ * Canonical chunk stream over a Qoder response body. Waits for the first chunk,
+ * so that an error reported before any output rejects instead of breaking a
+ * stream that was already handed out.
+ */
+async function createQoderStream(
+  body: ReadableStream<Uint8Array>,
+): Promise<ReadableStream<CanonicalStreamChunk>> {
+  const reader = body.getReader();
+  const chunks = readQoderChunks(reader);
+  let first: IteratorResult<CanonicalStreamChunk> | null = await chunks.next();
 
   return new ReadableStream<CanonicalStreamChunk>({
-    async start(controller) {
-      try {
-        while (!doneEmitted) {
-          const { done, value } = await reader.read();
-          if (done) {
-            buffer += decoder.decode();
-            if (buffer.length > 0) {
-              processLine(buffer, controller);
-              buffer = "";
-            }
-            break;
-          }
-
-          buffer += decoder.decode(value, { stream: true });
-          for (;;) {
-            const nl = buffer.indexOf("\n");
-            if (nl === -1) break;
-            const line = buffer.slice(0, nl);
-            buffer = buffer.slice(nl + 1);
-            processLine(line, controller);
-            if (doneEmitted) {
-              // Terminal frame received — drop upstream keepalive and end.
-              await reader.cancel().catch(() => {});
-              controller.close();
-              return;
-            }
-          }
-        }
-      } catch {
-        // fall through to terminal chunk + close
-      } finally {
-        if (!doneEmitted) {
-          try {
-            controller.enqueue({ delta: "", finishReason: "error" });
-            doneEmitted = true;
-          } catch {
-            // already closed
-          }
-        }
-        try {
-          controller.close();
-        } catch {
-          // already closed
-        }
-        await reader.cancel().catch(() => {});
-      }
+    async pull(controller) {
+      const next = first ?? (await chunks.next());
+      first = null;
+      if (next.done) controller.close();
+      else controller.enqueue(next.value);
     },
-    cancel() {
-      return reader.cancel().catch(() => {});
+    cancel(reason) {
+      return reader.cancel(reason);
     },
   });
 }
@@ -353,6 +373,7 @@ function createQoderStream(
 
 function assembleResponse(chunks: CanonicalStreamChunk[]): CanonicalResponse {
   let content = "";
+  let reasoning = "";
   let finishReason: CanonicalResponse["finishReason"] = "stop";
   const usage = { inputTokens: 0, outputTokens: 0 };
   const toolCalls = new Map<
@@ -362,13 +383,12 @@ function assembleResponse(chunks: CanonicalStreamChunk[]): CanonicalResponse {
 
   for (const chunk of chunks) {
     if (chunk.delta) content += chunk.delta;
+    if (chunk.reasoning) reasoning += chunk.reasoning;
     if (chunk.usage) {
       usage.inputTokens = chunk.usage.inputTokens;
       usage.outputTokens = chunk.usage.outputTokens;
     }
-    if (chunk.finishReason && chunk.finishReason !== "error") {
-      finishReason = chunk.finishReason;
-    }
+    if (chunk.finishReason) finishReason = chunk.finishReason;
     if (chunk.toolCallStart) {
       toolCalls.set(chunk.toolCallStart.toolCallId, {
         id: chunk.toolCallStart.toolCallId,
@@ -385,6 +405,7 @@ function assembleResponse(chunks: CanonicalStreamChunk[]): CanonicalResponse {
   }
 
   const parts: CanonicalContentPart[] = [];
+  if (reasoning) parts.push({ type: "reasoning", text: reasoning });
   if (content) parts.push({ type: "text", text: content });
   for (const tc of toolCalls.values()) {
     parts.push({
@@ -424,41 +445,11 @@ export const qoderAdapter: ProviderAdapter = {
     _baseUrl,
     opts,
   ): Promise<CanonicalResponse> {
-    const { response } = await executeQoderChat(
-      req,
-      credential.apiKey,
-      model,
-      opts,
-    );
-
-    if (!response.ok) {
-      await throwQoderProviderError(response);
-    }
-    if (!response.body) {
-      throw new Error("Qoder API returned no body");
-    }
-
     // Qoder always streams (payload.stream=true); consume the unwrapped
     // stream fully to assemble the non-streaming response.
-    const chunks: CanonicalStreamChunk[] = [];
-    const stream = createQoderStream(response.body);
-    const reader = stream.getReader();
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      chunks.push(value);
-    }
-    const failed = chunks.find((c) => c.finishReason === "error");
-    if (failed) {
-      const text = chunks
-        .filter((c) => c.delta)
-        .map((c) => c.delta)
-        .join("")
-        .trim();
-      throw new Error(text || "Qoder stream ended with an upstream error");
-    }
-
-    return carryRetryMeta(assembleResponse(chunks), response);
+    const stream = await openQoderChat(req, credential.apiKey, model, opts);
+    const chunks = await Bun.readableStreamToArray(stream);
+    return carryRetryMeta(assembleResponse(chunks), stream);
   },
 
   async sendStream(
@@ -468,20 +459,6 @@ export const qoderAdapter: ProviderAdapter = {
     _baseUrl,
     opts,
   ): Promise<ReadableStream<CanonicalStreamChunk>> {
-    const { response } = await executeQoderChat(
-      req,
-      credential.apiKey,
-      model,
-      opts,
-    );
-
-    if (!response.ok) {
-      await throwQoderProviderError(response);
-    }
-    if (!response.body) {
-      throw new Error("Qoder API returned no body");
-    }
-
-    return carryRetryMeta(createQoderStream(response.body), response);
+    return openQoderChat(req, credential.apiKey, model, opts);
   },
 };

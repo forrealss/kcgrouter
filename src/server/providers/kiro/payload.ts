@@ -3,343 +3,319 @@
  *
  * This is the most complex part of the Kiro adapter because Kiro enforces
  * strict conversation-shape rules:
- *   - History must open with a user turn
+ *   - History must open with a user turn, and the current message is one too
  *   - Turns must strictly alternate user/assistant
- *   - toolResults must be preceded by an assistant toolUses turn
+ *   - Every tool use needs a result in the next user turn, and vice versa
  *   - Tools schema lives on currentMessage only, not history
  *   - System messages are inlined into the first user message
  */
 import { randomUUID } from "node:crypto";
 import { extractSystemText, parseToolArguments } from "../helpers";
-import type { CanonicalRequest } from "../types";
+import type { CanonicalMessage, CanonicalRequest } from "../types";
 import {
   convertTools,
   dataUrlToKiroImage,
-  extractToolResultImages,
+  isPlainObject,
   modelSupportsImages,
   normalizeModelId,
-  serializeToolResultContent,
+  toKiroToolName,
   wrapSystemMessage,
 } from "./schema";
-import type { KiroImage, KiroMessage, KiroToolResult } from "./types";
+import type {
+  KiroAssistantTurn,
+  KiroImage,
+  KiroMessage,
+  KiroToolResult,
+  KiroUserTurn,
+} from "./types";
+
+const DEFAULT_MAX_TOKENS = 32_000;
+const MAX_OUTPUT_TOKENS = 64_000;
+
+const EMPTY_TURN = "(empty)";
+
+function joinText(...texts: string[]): string {
+  return texts.filter(Boolean).join("\n\n");
+}
+
+function textOf(msg: CanonicalMessage): string {
+  return msg.content
+    .flatMap((p) => (p.type === "text" ? [p.text] : []))
+    .join("\n");
+}
+
+/** Converts a user or tool message. */
+function toUserTurn(msg: CanonicalMessage, modelId: string): KiroUserTurn {
+  const images: KiroImage[] = [];
+  const toolResults: KiroToolResult[] = [];
+  let omittedImages = 0;
+
+  for (const part of msg.content) {
+    if (part.type === "image") {
+      const image = modelSupportsImages(modelId)
+        ? dataUrlToKiroImage(part.image)
+        : null;
+      if (image) images.push(image);
+      else omittedImages++;
+    } else if (part.type === "tool_result") {
+      toolResults.push({
+        toolUseId: part.toolCallId,
+        status: part.isError ? "error" : "success",
+        // Kiro rejects an empty string.
+        content: [{ text: part.content || "(no output)" }],
+      });
+    }
+  }
+
+  const reason = modelSupportsImages(modelId)
+    ? "only inline base64 images are supported"
+    : "this model does not accept images";
+  const turn: KiroUserTurn = {
+    content: joinText(
+      textOf(msg),
+      omittedImages > 0 ? `[${omittedImages} image(s) omitted: ${reason}]` : "",
+    ),
+    modelId,
+    origin: "AI_EDITOR",
+  };
+  if (images.length > 0) turn.images = images;
+  if (toolResults.length > 0) turn.userInputMessageContext = { toolResults };
+  return turn;
+}
+
+function toAssistantTurn(msg: CanonicalMessage): KiroAssistantTurn {
+  const toolUses = msg.content.flatMap((p) => {
+    if (p.type !== "tool_call") return [];
+    const input = parseToolArguments(p.arguments);
+    return [
+      {
+        toolUseId: p.id,
+        name: toKiroToolName(p.name),
+        input: isPlainObject(input) ? input : {},
+      },
+    ];
+  });
+  return {
+    content: textOf(msg),
+    ...(toolUses.length > 0 ? { toolUses } : {}),
+  };
+}
+
+/** Appends a turn, merging it into the last one when both have the same role. */
+function appendTurn(turns: KiroMessage[], next: KiroMessage): void {
+  const last = turns[turns.length - 1];
+
+  if (last?.userInputMessage && next.userInputMessage) {
+    const into = last.userInputMessage;
+    const from = next.userInputMessage;
+    into.content = joinText(into.content, from.content);
+    if (from.images) into.images = [...(into.images ?? []), ...from.images];
+    const results = from.userInputMessageContext?.toolResults;
+    if (results) {
+      into.userInputMessageContext = {
+        toolResults: [
+          ...(into.userInputMessageContext?.toolResults ?? []),
+          ...results,
+        ],
+      };
+    }
+    return;
+  }
+
+  if (last?.assistantResponseMessage && next.assistantResponseMessage) {
+    const into = last.assistantResponseMessage;
+    const from = next.assistantResponseMessage;
+    into.content = joinText(into.content, from.content);
+    if (from.toolUses) {
+      into.toolUses = [...(into.toolUses ?? []), ...from.toolUses];
+    }
+    return;
+  }
+
+  turns.push(next);
+}
 
 /**
- * Every toolResults array must be preceded by an assistant turn carrying
- * toolUses. Orphans (truncated history) are inlined as text instead.
+ * Kiro rejects a tool result without its call and a call without its result
+ * (truncated or interrupted history). The unpaired half becomes plain text.
  */
-function inlineOrphanedToolResults(
-  msg: KiroMessage | undefined,
-  prev: KiroMessage | undefined,
-): void {
-  const ctx = msg?.userInputMessage?.userInputMessageContext;
-  if (!ctx?.toolResults) return;
-  if ((prev?.assistantResponseMessage?.toolUses?.length ?? 0) > 0) return;
+function pairToolCalls(turns: KiroMessage[]): void {
+  turns.forEach(({ userInputMessage: user }, i) => {
+    if (!user) return;
+    const assistant = turns[i - 1]?.assistantResponseMessage;
+    const unanswered = new Map(
+      assistant?.toolUses?.map((use) => [use.toolUseId, use]),
+    );
 
-  const text = ctx.toolResults
-    .map((tr) => {
-      const body = tr.content.map((c) => c.text).join("\n");
-      return tr.toolUseId
-        ? `[Tool Result (${tr.toolUseId})]\n${body}`
-        : `[Tool Result]\n${body}`;
-    })
-    .join("\n\n");
+    const paired: KiroToolResult[] = [];
+    for (const result of user.userInputMessageContext?.toolResults ?? []) {
+      if (unanswered.delete(result.toolUseId)) {
+        paired.push(result);
+        continue;
+      }
+      const body = result.content.map((c) => c.text).join("\n");
+      user.content = joinText(
+        user.content,
+        `[Tool Result (${result.toolUseId})]\n${body}`,
+      );
+    }
+    if (paired.length > 0) {
+      user.userInputMessageContext = { toolResults: paired };
+    } else {
+      delete user.userInputMessageContext;
+    }
 
-  const original = msg?.userInputMessage?.content ?? "";
-  if (msg?.userInputMessage) {
-    msg.userInputMessage.content = original ? `${original}\n\n${text}` : text;
-  }
-  delete ctx.toolResults;
-  if (Object.keys(ctx).length === 0) {
-    delete msg?.userInputMessage?.userInputMessageContext;
-  }
+    if (!assistant?.toolUses || unanswered.size === 0) return;
+    for (const use of unanswered.values()) {
+      assistant.content = joinText(
+        assistant.content,
+        `[Tool call: ${use.name}(${JSON.stringify(use.input)})]`,
+      );
+    }
+    const answered = assistant.toolUses.filter(
+      (use) => !unanswered.has(use.toolUseId),
+    );
+    if (answered.length > 0) assistant.toolUses = answered;
+    else delete assistant.toolUses;
+  });
 }
 
 /** Translates canonical messages into Kiro's wire format. */
 function translateMessages(
   req: CanonicalRequest,
-  normalizedModel: string,
-): {
-  history: KiroMessage[];
-  currentMessage: KiroMessage;
-} {
-  const history: KiroMessage[] = [];
-  let systemContent = extractSystemText(req) ?? "";
-  const pendingToolResults: KiroToolResult[] = [];
-  // Images ride on `userInputMessage.images` (not userInputMessageContext).
-  const supportsImages = modelSupportsImages(normalizedModel);
-  const pendingImages: KiroImage[] = [];
+  modelId: string,
+): { history: KiroMessage[]; currentMessage: KiroUserTurn } {
+  const syntheticUserTurn = (content: string): KiroUserTurn => ({
+    content,
+    modelId,
+    origin: "AI_EDITOR",
+  });
 
-  /** Moves queued images onto a user turn. */
-  const attachImages = (m: KiroMessage) => {
-    if (pendingImages.length > 0 && m.userInputMessage) {
-      m.userInputMessage.images = pendingImages.splice(0);
-    }
-  };
-
+  const turns: KiroMessage[] = [];
   for (const msg of req.messages) {
     if (msg.role === "system") continue;
+    appendTurn(
+      turns,
+      msg.role === "assistant"
+        ? { assistantResponseMessage: toAssistantTurn(msg) }
+        : { userInputMessage: toUserTurn(msg, modelId) },
+    );
+  }
 
-    // Collect tool results (from tool-role or user-role messages)
-    if (msg.role === "tool" || msg.role === "user") {
-      for (const part of msg.content) {
-        if (part.type === "tool_result") {
-          pendingToolResults.push({
-            toolUseId: part.toolCallId,
-            status: "success",
-            content: [{ text: serializeToolResultContent(part.content) }],
-          });
-          if (supportsImages) {
-            pendingImages.push(...extractToolResultImages(part.content));
-          }
-        }
-      }
+  const first = turns[0]?.userInputMessage ?? syntheticUserTurn("");
+  if (!turns[0]?.userInputMessage) turns.unshift({ userInputMessage: first });
+  const currentMessage =
+    turns[turns.length - 1]?.userInputMessage ?? syntheticUserTurn("...");
+  if (!turns[turns.length - 1]?.userInputMessage) {
+    turns.push({ userInputMessage: currentMessage });
+  }
+
+  pairToolCalls(turns);
+
+  const system = extractSystemText(req);
+  if (system) {
+    first.content = joinText(wrapSystemMessage(system), first.content);
+  }
+
+  for (const { userInputMessage: user, assistantResponseMessage } of turns) {
+    if (assistantResponseMessage) {
+      assistantResponseMessage.content ||= EMPTY_TURN;
     }
-
-    if (msg.role === "tool") continue;
-
-    if (msg.role === "user") {
-      let content = msg.content
-        .filter((p) => p.type === "text")
-        .map((p) => (p as { type: "text"; text: string }).text)
-        .join("\n");
-
-      if (supportsImages) {
-        for (const p of msg.content) {
-          if (p.type !== "image") continue;
-          const img = dataUrlToKiroImage(p.image);
-          if (img) pendingImages.push(img);
-        }
-      }
-
-      if (systemContent) {
-        content = `${wrapSystemMessage(systemContent)}\n\n${content}`;
-        systemContent = "";
-      }
-
-      const userMsg: KiroMessage = {
-        userInputMessage: {
-          content,
-          modelId: normalizedModel,
-          origin: "AI_EDITOR",
-        },
-      };
-
-      if (pendingToolResults.length > 0 && userMsg.userInputMessage) {
-        userMsg.userInputMessage.userInputMessageContext = {
-          toolResults: pendingToolResults.splice(0),
-        };
-      }
-
-      attachImages(userMsg);
-      history.push(userMsg);
-      continue;
-    }
-
-    if (msg.role === "assistant") {
-      // Flush pending tool results BEFORE the assistant turn to maintain
-      // the tool_use → tool_result chain required by Kiro. Without this,
-      // tool results end up at the end of history, after the next assistant
-      // turn, causing 400 TOOL_USE_RESULT_MISMATCH.
-      if (pendingToolResults.length > 0) {
-        const text = pendingToolResults
-          .flatMap((r) => r.content.map((c) => c.text))
-          .join("\n\n");
-        const toolTurn: KiroMessage = {
-          userInputMessage: {
-            content: text || "...",
-            modelId: normalizedModel,
-            origin: "AI_EDITOR",
-            userInputMessageContext: {
-              toolResults: pendingToolResults.splice(0),
-            },
-          },
-        };
-        attachImages(toolTurn);
-        history.push(toolTurn);
-      }
-
-      const content = msg.content
-        .filter((p) => p.type === "text")
-        .map((p) => (p as { type: "text"; text: string }).text)
-        .join("\n");
-
-      const assistantMsg: KiroMessage = {
-        assistantResponseMessage: {
-          content: content || "(empty)",
-        },
-      };
-
-      const toolUses = msg.content
-        .filter((p) => p.type === "tool_call")
-        .map((p) => {
-          const tc = p as {
-            type: "tool_call";
-            id: string;
-            name: string;
-            arguments: unknown;
-          };
-          return {
-            toolUseId: tc.id,
-            name: tc.name,
-            input: parseToolArguments(tc.arguments),
-          };
-        });
-
-      if (toolUses.length > 0) {
-        (
-          assistantMsg.assistantResponseMessage as Record<string, unknown>
-        ).toolUses = toolUses;
-      }
-
-      history.push(assistantMsg);
+    if (user && !user.images && !user.userInputMessageContext) {
+      user.content ||= EMPTY_TURN;
     }
   }
 
-  // Trailing tool results with no following user turn become their own turn.
-  if (pendingToolResults.length > 0) {
-    const text = pendingToolResults
-      .flatMap((r) => r.content.map((c) => c.text))
-      .join("\n\n");
-
-    const toolTurn: KiroMessage = {
-      userInputMessage: {
-        content: text || "...",
-        modelId: normalizedModel,
-        origin: "AI_EDITOR",
-        userInputMessageContext: { toolResults: pendingToolResults.splice(0) },
-      },
-    };
-    attachImages(toolTurn);
-    history.push(toolTurn);
-  }
-
-  // Kiro requires history to open with a user turn.
-  if (history.length > 0 && history[0]?.assistantResponseMessage) {
-    history.unshift({
-      userInputMessage: {
-        content: "(empty)",
-        modelId: normalizedModel,
-        origin: "AI_EDITOR",
-      },
-    });
-  }
-
-  // Kiro requires strictly alternating user/assistant turns.
-  const alternating: KiroMessage[] = [];
-  for (const item of history) {
-    const last = alternating[alternating.length - 1];
-    if (item.userInputMessage && last?.userInputMessage) {
-      alternating.push({ assistantResponseMessage: { content: "(empty)" } });
-    }
-    alternating.push(item);
-  }
-
-  // Kiro requires currentMessage to be a user turn.
-  let currentMessage: KiroMessage;
-  if (alternating[alternating.length - 1]?.userInputMessage) {
-    currentMessage = alternating.pop() as KiroMessage;
-  } else {
-    currentMessage = {
-      userInputMessage: {
-        content: "...",
-        modelId: normalizedModel,
-        origin: "AI_EDITOR",
-      },
-    };
-  }
-
-  // Inline orphaned tool results.
-  alternating.forEach((item, i) => {
-    inlineOrphanedToolResults(item, alternating[i - 1]);
-  });
-  inlineOrphanedToolResults(
-    currentMessage,
-    alternating[alternating.length - 1],
-  );
-
-  return { history: alternating, currentMessage };
+  return { history: turns.slice(0, -1), currentMessage };
 }
 
-/** Synthesizes minimal tool specs from history when caller sent none. */
-function resolveTools(
-  kiroTools: Record<string, unknown>[] | null,
-  history: KiroMessage[],
-  currentMessage: KiroMessage,
-): Record<string, unknown>[] | null {
-  let toolsForRequest = kiroTools;
+/** Kiro rejects tool uses in history when the request declares no tools. */
+function synthesizeTools(history: KiroMessage[]): Record<string, unknown>[] {
+  const names = history.flatMap(
+    (turn) =>
+      turn.assistantResponseMessage?.toolUses?.map((use) => use.name) ?? [],
+  );
+  return convertTools(
+    [...new Set(names)].filter(Boolean).map((name) => ({ name })),
+  );
+}
 
-  if (!toolsForRequest) {
-    const seen = new Set<string>();
-    const synthesized: Record<string, unknown>[] = [];
-    for (const item of [...history, currentMessage]) {
-      for (const use of item.assistantResponseMessage?.toolUses ?? []) {
-        if (!use.name || seen.has(use.name)) continue;
-        seen.add(use.name);
-        synthesized.push({
-          toolSpecification: {
-            name: use.name,
-            description: `Tool: ${use.name}`,
-            inputSchema: {
-              json: { type: "object", properties: {}, required: [] },
-            },
-          },
-        });
-      }
-    }
-    if (synthesized.length > 0) toolsForRequest = synthesized;
+/** Wire name to the client's name, for restoring truncated names in replies. */
+export function kiroToolNames(req: CanonicalRequest): Map<string, string> {
+  const names = [
+    ...(req.tools ?? []).map((t) => t.name),
+    ...req.messages.flatMap((m) =>
+      m.content.flatMap((p) => (p.type === "tool_call" ? [p.name] : [])),
+    ),
+  ];
+  return new Map(names.map((name) => [toKiroToolName(name), name]));
+}
+
+const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+
+/**
+ * Per-family reasoning fields, or undefined for models without an effort
+ * setting: those reject the field.
+ */
+function reasoningFields(
+  modelId: string,
+  requested: string | undefined,
+): Record<string, unknown> | undefined {
+  let effort = requested?.toLowerCase();
+  if (effort === "minimal") effort = "low";
+
+  if (modelId.startsWith("gpt-5.6-") && effort === "none") {
+    return { reasoning: { effort } };
+  }
+  if (!effort || !EFFORTS.includes(effort)) return undefined;
+  if (modelId.startsWith("gpt-5.6-") || modelId === "amazon-ergo") {
+    return { reasoning: { effort } };
   }
 
-  return toolsForRequest;
+  const version = /^claude-(?:opus|sonnet)-(\d+(?:\.\d)?)$/.exec(modelId)?.[1];
+  if (!version || Number(version) < 4.6) return undefined;
+  if (version === "4.6" && effort === "xhigh") effort = "high";
+  return {
+    output_config: { effort },
+    thinking: { type: "adaptive", display: "summarized" },
+  };
 }
 
 export function buildKiroPayload(
   req: CanonicalRequest,
   model: string,
 ): Record<string, unknown> {
-  const normalizedModel = normalizeModelId(model);
+  const modelId = normalizeModelId(model);
+  const { history, currentMessage } = translateMessages(req, modelId);
 
-  const kiroTools =
-    req.tools && req.tools.length > 0 ? convertTools(req.tools) : null;
-
-  const { history, currentMessage } = translateMessages(req, normalizedModel);
-
-  // Synthesize missing tool schemas from history.
-  const toolsForRequest = resolveTools(kiroTools, history, currentMessage);
-
-  // Tools schema belongs on currentMessage only.
-  if (toolsForRequest && currentMessage.userInputMessage) {
-    currentMessage.userInputMessage.userInputMessageContext = {
-      ...(currentMessage.userInputMessage.userInputMessageContext ?? {}),
-      tools: toolsForRequest,
+  const tools = req.tools?.length
+    ? convertTools(req.tools)
+    : synthesizeTools(history);
+  if (tools.length > 0) {
+    currentMessage.userInputMessageContext = {
+      ...currentMessage.userInputMessageContext,
+      tools,
     };
   }
 
-  // Strip tools from history turns — Kiro validates against currentMessage.
-  for (const item of history) {
-    const ctx = item.userInputMessage?.userInputMessageContext;
-    if (!ctx) continue;
-    delete ctx.tools;
-    if (Object.keys(ctx).length === 0) {
-      delete item.userInputMessage?.userInputMessageContext;
-    }
-  }
-
-  const payload: Record<string, unknown> = {
+  const reasoning = reasoningFields(modelId, req.reasoningEffort);
+  return {
     conversationState: {
       chatTriggerType: "MANUAL",
       conversationId: randomUUID(),
-      currentMessage,
+      currentMessage: { userInputMessage: currentMessage },
       history,
     },
     inferenceConfig: {
-      maxTokens: req.maxTokens ?? 4096,
+      maxTokens:
+        req.maxTokens && req.maxTokens > 0
+          ? Math.min(req.maxTokens, MAX_OUTPUT_TOKENS)
+          : DEFAULT_MAX_TOKENS,
+      // Models that think adaptively answer 400 to a temperature.
+      ...(req.temperature !== undefined && !reasoning
+        ? { temperature: req.temperature }
+        : {}),
     },
+    ...(reasoning ? { additionalModelRequestFields: reasoning } : {}),
   };
-
-  if (req.temperature !== undefined) {
-    (payload.inferenceConfig as Record<string, unknown>).temperature =
-      req.temperature;
-  }
-
-  return payload;
 }

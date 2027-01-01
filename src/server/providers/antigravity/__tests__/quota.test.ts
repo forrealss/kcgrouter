@@ -6,7 +6,7 @@ import {
   parseResetTime,
   parseWeeklyQuotaSummary,
   QUOTA_CACHE_TTL_MS,
-  reconcileWeeklyAgainstModels,
+  reconcileSessionRows,
 } from "../quota";
 
 // --- parseResetTime ---
@@ -43,6 +43,21 @@ describe("antigravity quota — parseResetTime", () => {
 // --- parseModelQuotas (fetchAvailableModels) ---
 
 describe("antigravity quota — parseModelQuotas", () => {
+  test("covers the catalog, wire ids included", () => {
+    const info = { quotaInfo: { remainingFraction: 1 } };
+    const quotas = parseModelQuotas({
+      models: {
+        "gemini-4-neon-high": info,
+        "gemini-3.7-flash-tiered": info,
+        "gemini-3.1-flash-image": info,
+      },
+    });
+    expect(Object.keys(quotas)).toEqual([
+      "gemini-4-neon-high",
+      "gemini-3.7-flash-tiered",
+    ]);
+  });
+
   test("extracts remaining fraction as promille used/total for known models", () => {
     const quotas = parseModelQuotas({
       models: {
@@ -186,13 +201,17 @@ describe("antigravity quota — parseWeeklyQuotaSummary", () => {
     expect(weekly.claude_gpt_weekly?.displayName).toBe("Claude & GPT (Weekly)");
   });
 
-  test("skips non-weekly, disabled, and fraction-less buckets", () => {
+  test("skips unknown windows, disabled weekly, and fraction-less buckets", () => {
     const weekly = parseWeeklyQuotaSummary({
       groups: [
         {
           displayName: "Gemini",
           buckets: [
-            { bucketId: "daily", displayName: "Daily", remainingFraction: 0.5 },
+            {
+              bucketId: "monthly",
+              displayName: "Monthly",
+              remainingFraction: 0.5,
+            },
             {
               bucketId: "weekly",
               displayName: "Weekly",
@@ -205,6 +224,44 @@ describe("antigravity quota — parseWeeklyQuotaSummary", () => {
       ],
     });
     expect(weekly).toEqual({});
+  });
+
+  test("separates Argon, both windows, and nested fractions", () => {
+    const rows = parseWeeklyQuotaSummary({
+      groups: [
+        {
+          displayName: "Gemini 4 Argon",
+          buckets: [{ window: "weekly", remainingFraction: 0.2 }],
+        },
+        {
+          displayName: "Gemini Models",
+          buckets: [
+            {
+              window: "weekly",
+              remaining: {
+                remainingFraction: 0.7,
+                resetTime: "2026-09-21T00:00:00Z",
+              },
+            },
+            { window: "5h", remainingFraction: 0.5 },
+          ],
+        },
+        {
+          displayName: "Claude & GPT",
+          buckets: [{ window: "5h", disabled: true, remainingFraction: 1 }],
+        },
+      ],
+    });
+    expect(
+      Object.entries(rows).map(([key, row]) => [key, row.remainingPercentage]),
+    ).toEqual([
+      ["gemini_argon_weekly", 20],
+      ["gemini_weekly", 70],
+      ["gemini_session", 50],
+      ["claude_gpt_session", 0],
+    ]);
+    expect(rows.gemini_weekly?.resetAt).toBe("2026-09-21T00:00:00.000Z");
+    expect(rows.gemini_session?.displayName).toBe("Gemini (5h)");
   });
 
   test("keeps the first matching bucket per family", () => {
@@ -336,9 +393,9 @@ describe("antigravity quota — cache", () => {
   });
 });
 
-// --- reconcileWeeklyAgainstModels (free-tier bug) ---
+// --- reconcileSessionRows ---
 
-describe("antigravity quota — reconcileWeeklyAgainstModels", () => {
+describe("antigravity quota — reconcileSessionRows", () => {
   const model = (remainingPercentage: number, resetAt?: string) => ({
     used: 1000 - remainingPercentage * 10,
     total: 1000,
@@ -346,14 +403,14 @@ describe("antigravity quota — reconcileWeeklyAgainstModels", () => {
     remainingPercentage,
   });
 
-  test("forces weekly to exhausted when every model of the family is at 0%", () => {
-    const weekly = {
-      gemini_weekly: {
+  test("forces the 5h row to exhausted when every model of the family is at 0%", () => {
+    const rows = {
+      gemini_session: {
         used: 0,
         total: 1000,
         resetAt: "2026-09-28T00:00:00.000Z",
         remainingPercentage: 100,
-        displayName: "Gemini (Weekly)",
+        displayName: "Gemini (5h)",
       },
     };
     const models = {
@@ -361,21 +418,37 @@ describe("antigravity quota — reconcileWeeklyAgainstModels", () => {
       "gemini-pro-agent": model(0, "2026-09-19T10:00:00.000Z"),
     };
 
-    const result = reconcileWeeklyAgainstModels(models, weekly);
-    expect(result.gemini_weekly?.used).toBe(1000);
-    expect(result.gemini_weekly?.remainingPercentage).toBe(0);
+    const result = reconcileSessionRows(models, rows);
+    expect(result.gemini_session?.used).toBe(1000);
+    expect(result.gemini_session?.remainingPercentage).toBe(0);
     // reset time moves to the family's max reset time
-    expect(result.gemini_weekly?.resetAt).toBe("2026-09-19T10:00:00.000Z");
+    expect(result.gemini_session?.resetAt).toBe("2026-09-19T10:00:00.000Z");
   });
 
-  test("leaves weekly alone when some models still have headroom", () => {
-    const weekly = {
-      gemini_weekly: {
+  test("never touches the weekly row", () => {
+    const row = {
+      used: 0,
+      total: 1000,
+      resetAt: null,
+      remainingPercentage: 100,
+      displayName: "Gemini (Weekly)",
+    };
+    const result = reconcileSessionRows(
+      { "gemini-pro-agent": model(0, "2026-09-19T10:00:00.000Z") },
+      { gemini_weekly: { ...row }, gemini_session: { ...row } },
+    );
+    expect(result.gemini_weekly).toEqual(row);
+    expect(result.gemini_session?.remainingPercentage).toBe(0);
+  });
+
+  test("leaves the row alone when some models still have headroom", () => {
+    const rows = {
+      gemini_session: {
         used: 0,
         total: 1000,
         resetAt: null,
         remainingPercentage: 100,
-        displayName: "Gemini (Weekly)",
+        displayName: "Gemini (5h)",
       },
     };
     const models = {
@@ -383,25 +456,25 @@ describe("antigravity quota — reconcileWeeklyAgainstModels", () => {
       "gemini-pro-agent": model(25),
     };
 
-    const result = reconcileWeeklyAgainstModels(models, weekly);
-    expect(result.gemini_weekly?.remainingPercentage).toBe(100);
+    const result = reconcileSessionRows(models, rows);
+    expect(result.gemini_session?.remainingPercentage).toBe(100);
   });
 
   test("reconciles claude family independently of gemini", () => {
-    const weekly = {
-      gemini_weekly: {
+    const rows = {
+      gemini_session: {
         used: 0,
         total: 1000,
         resetAt: null,
         remainingPercentage: 50,
-        displayName: "Gemini (Weekly)",
+        displayName: "Gemini (5h)",
       },
-      claude_gpt_weekly: {
+      claude_gpt_session: {
         used: 0,
         total: 1000,
         resetAt: null,
         remainingPercentage: 80,
-        displayName: "Claude & GPT (Weekly)",
+        displayName: "Claude & GPT (5h)",
       },
     };
     const models = {
@@ -410,22 +483,22 @@ describe("antigravity quota — reconcileWeeklyAgainstModels", () => {
       "claude-opus-4-6-thinking": model(0, "2026-09-17T00:00:00.000Z"),
     };
 
-    const result = reconcileWeeklyAgainstModels(models, weekly);
-    expect(result.gemini_weekly?.remainingPercentage).toBe(50);
-    expect(result.claude_gpt_weekly?.remainingPercentage).toBe(0);
+    const result = reconcileSessionRows(models, rows);
+    expect(result.gemini_session?.remainingPercentage).toBe(50);
+    expect(result.claude_gpt_session?.remainingPercentage).toBe(0);
   });
 
   test("ignores families with no per-model rows (e.g. free tier)", () => {
-    const weekly = {
-      gemini_weekly: {
+    const rows = {
+      gemini_session: {
         used: 0,
         total: 1000,
         resetAt: null,
         remainingPercentage: 100,
-        displayName: "Gemini (Weekly)",
+        displayName: "Gemini (5h)",
       },
     };
-    const result = reconcileWeeklyAgainstModels({}, weekly);
-    expect(result.gemini_weekly?.remainingPercentage).toBe(100);
+    const result = reconcileSessionRows({}, rows);
+    expect(result.gemini_session?.remainingPercentage).toBe(100);
   });
 });

@@ -1,15 +1,10 @@
 /**
- * Kiro usage extraction helpers, shared by the streaming and non-streaming
- * paths.
+ * Kiro usage extraction helpers.
  *
- * Verified against OmniRouter's Kiro executor (9router/open-sse/executors/
- * kiro.js): the only frames that carry *token counts* are `metricsEvent` and
- * `usageEvent` (camelCase `inputTokens`/`outputTokens`). `meteringEvent`
- * carries **credits** (`usage` + `unit`), not tokens — reading it as token
- * counts yields permanent 0. When no token data arrives at all (common: Kiro
- * omits the metering trailer on many turns), the usage is estimated the same
- * way OmniRouter does: input from `contextUsagePercentage` × context window,
- * output from emitted characters ÷ 4.
+ * Real token counts arrive only in `metricsEvent`, `usageEvent` or the `usage`
+ * object of a `metadataEvent`. `meteringEvent` carries **credits** (`usage` +
+ * `unit`), not tokens. Live traffic often has no token data at all; usage is
+ * then estimated from `contextUsagePercentage` and the emitted characters.
  */
 
 export interface KiroTokenUsage {
@@ -29,10 +24,9 @@ function toNumber(value: unknown): number | undefined {
 }
 
 /**
- * Reads real token counts from a usage-carrying frame (`metricsEvent` /
- * `usageEvent`), tolerating nested payloads and snake_case variants. Returns
- * null when the frame carries no token data, so callers can distinguish
- * "no data" from "zero tokens".
+ * Reads real token counts from a usage-carrying frame, tolerating nested
+ * payloads and snake_case variants. Returns null when the frame carries no
+ * token data, so callers can distinguish "no data" from "zero tokens".
  */
 export function parseKiroTokenUsage(
   eventType: string,
@@ -40,14 +34,16 @@ export function parseKiroTokenUsage(
 ): KiroTokenUsage | null {
   if (!payload) return null;
 
-  let raw: Record<string, unknown>;
+  let raw: Record<string, unknown> | undefined;
   if (eventType === "metricsEvent") {
     raw = (payload.metricsEvent as Record<string, unknown>) ?? payload;
   } else if (eventType === "usageEvent") {
     raw = (payload.usageEvent as Record<string, unknown>) ?? payload;
-  } else {
-    return null;
+  } else if (eventType === "metadataEvent") {
+    const nested = payload.metadataEvent as Record<string, unknown> | undefined;
+    raw = (payload.usage ?? nested?.usage) as typeof raw;
   }
+  if (!raw) return null;
 
   const inputTokens =
     toNumber(raw.inputTokens) ??
@@ -84,20 +80,19 @@ export function parseKiroMetering(
 }
 
 /**
- * Estimates input/output tokens when Kiro sent no token data. Mirrors
- * OmniRouter's fallback: input from `contextUsagePercentage` against the model
- * context window, output from emitted characters (≈4 chars/token).
+ * Estimates input/output tokens when Kiro sent no token data. The percentage
+ * covers the whole context including the answer, so the output (≈4 chars per
+ * token) is subtracted from it to get the input.
  */
 export function estimateKiroUsage(
   contextUsagePercentage: number,
   outputChars: number,
   contextWindow: number,
 ): KiroTokenUsage {
-  const inputTokens =
-    contextUsagePercentage > 0
-      ? Math.floor((contextUsagePercentage * contextWindow) / 100)
-      : 0;
   const outputTokens =
     outputChars > 0 ? Math.max(1, Math.floor(outputChars / 4)) : 0;
-  return { inputTokens, outputTokens };
+  const totalTokens = Math.floor(
+    (contextUsagePercentage * contextWindow) / 100,
+  );
+  return { inputTokens: Math.max(0, totalTokens - outputTokens), outputTokens };
 }

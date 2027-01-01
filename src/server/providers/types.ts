@@ -11,7 +11,10 @@ export interface CanonicalMessage {
 
 export type CanonicalContentPart =
   | { type: "text"; text: string }
+  /** `image` is a data URL or a remote http(s) URL. */
   | { type: "image"; image: string }
+  /** Assistant reasoning replayed from history. Adapters may ignore it. */
+  | { type: "reasoning"; text: string }
   | {
       type: "tool_call";
       id: string;
@@ -20,15 +23,37 @@ export type CanonicalContentPart =
       /** Gemini/Antigravity thought signature returned with the call. */
       thoughtSignature?: string;
     }
-  | { type: "tool_result"; toolCallId: string; content: string };
+  | {
+      type: "tool_result";
+      toolCallId: string;
+      /** Always plain text; images from the result follow as image parts. */
+      content: string;
+      isError?: boolean;
+    };
+
+export type CanonicalToolChoice =
+  "auto" | "none" | "required" | { name: string };
+
+export interface CacheControl {
+  type: "ephemeral";
+  ttl?: string;
+}
 
 export interface CanonicalRequest {
   messages: CanonicalMessage[];
   modelHint?: string;
+  /** Undefined when the client sent no limit; adapters pick the default. */
   maxTokens?: number;
   temperature?: number;
   stream: boolean;
   tools?: CanonicalToolDefinition[];
+  toolChoice?: CanonicalToolChoice;
+  /** Stop sequences; undefined when the client sent none. */
+  stop?: string[];
+  /** The client's own wording ("low", "xhigh", ...); adapters must clamp it. */
+  reasoningEffort?: string;
+  /** The client's request-level Anthropic `cache_control`. */
+  cacheControl?: CacheControl;
 }
 
 export interface CanonicalToolDefinition {
@@ -37,10 +62,27 @@ export interface CanonicalToolDefinition {
   parameters?: unknown;
 }
 
+export interface CanonicalUsage {
+  /** Whole prompt, including cache reads and cache writes. */
+  inputTokens: number;
+  /** Everything generated, including reasoning tokens. */
+  outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+}
+
+export type CanonicalFinishReason =
+  | "stop"
+  | "length"
+  | "tool_call"
+  /** The upstream refused or filtered the answer. */
+  | "content_filter"
+  | "error";
+
 export interface CanonicalResponse {
   message: CanonicalMessage;
-  usage: { inputTokens: number; outputTokens: number };
-  finishReason: "stop" | "length" | "tool_call" | "error";
+  usage: CanonicalUsage;
+  finishReason: CanonicalFinishReason;
 }
 
 export interface CanonicalStreamChunk {
@@ -56,8 +98,8 @@ export interface CanonicalStreamChunk {
     toolCallId: string;
     arguments: string;
   };
-  finishReason?: "stop" | "length" | "tool_call" | "error";
-  usage?: { inputTokens: number; outputTokens: number };
+  finishReason?: CanonicalFinishReason;
+  usage?: CanonicalUsage;
 }
 
 // --- Provider Adapter Interface ---
@@ -70,20 +112,30 @@ export interface CanonicalStreamChunk {
  */
 export interface AdapterRequestOptions {
   retry?: RetryConfig;
+  /** Extra headers, for an adapter that delegates to another adapter. */
+  headers?: Record<string, string>;
+  /** Overrides the budget for response headers (see fetchWithRetry). */
+  timeoutMs?: number;
+}
+
+export interface AdapterCredential {
+  apiKey: string;
+  /** Local account id: a stable per-account seed that is not a secret. */
+  accountId?: string;
 }
 
 export interface ProviderAdapter {
   readonly transport: ProviderTransport;
   send(
     request: CanonicalRequest,
-    credential: { apiKey: string },
+    credential: AdapterCredential,
     model: string,
     baseUrl?: string,
     opts?: AdapterRequestOptions,
   ): Promise<CanonicalResponse>;
   sendStream(
     request: CanonicalRequest,
-    credential: { apiKey: string },
+    credential: AdapterCredential,
     model: string,
     baseUrl?: string,
     opts?: AdapterRequestOptions,

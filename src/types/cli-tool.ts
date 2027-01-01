@@ -13,8 +13,6 @@ export interface CLIToolRoleSlot {
   envKey: string;
   /** Display label shown in the form. */
   label: string;
-  /** Fallback model id when the user leaves the slot empty. */
-  defaultValue?: string;
 }
 
 /** Per-tool UI hints so the generic config form adapts to each tool. */

@@ -15,11 +15,7 @@ import type { ProviderAccount } from "@/types/provider";
  * don't" instead of collapsing it to a single account state.
  */
 export type ProviderHealth =
-  | "online"
-  | "degraded"
-  | "error"
-  | "expired"
-  | "unconfigured";
+  "online" | "degraded" | "error" | "expired" | "unconfigured";
 
 export interface StatusMeta {
   label: string;
@@ -69,11 +65,7 @@ export const providerHealthMeta: Record<ProviderHealth, StatusMeta> = {
  * from `cooldownUntil`, and disabled from the separate `enabled` flag.
  */
 export type AccountStatusKey =
-  | "active"
-  | "error"
-  | "expired"
-  | "cooldown"
-  | "disabled";
+  "active" | "error" | "expired" | "cooldown" | "disabled";
 
 export const accountStatusMeta: Record<AccountStatusKey, StatusMeta> = {
   active: {

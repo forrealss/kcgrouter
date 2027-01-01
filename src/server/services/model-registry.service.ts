@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { get, query, run } from "../../db/client";
 import type { ProviderModelRow } from "../../db/schema";
+import { fetchCommandCodeModels } from "../providers/command-code/model-catalog";
 import { resolveQoderModels } from "../providers/qoder/model-catalog";
 
 export interface ProviderModel {
@@ -248,6 +249,20 @@ export async function previewQoderModels(
     contextLength: model.contextLength,
     maxOutputTokens:
       model.maxOutputTokens > 0 ? model.maxOutputTokens : undefined,
+    exists: Boolean(getModelByProviderAndModelId(providerId, model.id)),
+  }));
+}
+
+/** Same as `previewQoderModels`, from Command Code's public catalog. */
+export async function previewCommandCodeModels(
+  providerId: string,
+  baseUrl: string,
+): Promise<ModelCandidate[]> {
+  const models = await fetchCommandCodeModels(baseUrl);
+  return models.map((model) => ({
+    modelId: model.id,
+    modelName: model.name,
+    contextLength: model.contextLength,
     exists: Boolean(getModelByProviderAndModelId(providerId, model.id)),
   }));
 }

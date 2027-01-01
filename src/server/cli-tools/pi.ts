@@ -4,12 +4,12 @@
  * defaultModel). See https://pi.dev/docs/latest/models.
  *
  * Merge strategy: upsert `providers.kcgrouter` into models.json, preserve
- * all other providers.
+ * all other providers and any field the user added to a model entry.
  */
 
 import { existsSync } from "node:fs";
-import { getModelByProviderAndModelId } from "../services/model-registry.service";
-import { getProviderByPrefix } from "../services/provider-registry.service";
+import { isAbsolute, join } from "node:path";
+import { resolveModelLimits } from "./model-limits";
 import {
   type CLIToolDefinition,
   commandExists,
@@ -25,54 +25,21 @@ const PROVIDER_KEY = "kcgrouter";
 
 interface PiModelEntry {
   id: string;
+  input?: string[];
   contextWindow?: number;
   maxTokens?: number;
 }
 
 /**
- * Look up the real context window / max output tokens for a routed model
- * selector (e.g. "cc/claude-sonnet-5"), so Pi's models.json doesn't fall
- * back to its small defaults (128000 / 16384) — that would trigger constant
- * auto-compaction on models the router actually serves with a much larger
- * window (e.g. a 1M-token Sonnet).
- *
- * Combo selectors (no "/" prefix) have no single fixed model, so they are
- * left unenriched and keep Pi's defaults.
+ * Pi defaults an entry to text-only input with a 128000 / 16384 token budget.
+ * Fields the user set by hand win, except the limits known from the registry.
  */
-function resolveModelLimits(
-  selector: string,
-): { contextWindow?: number; maxTokens?: number } | null {
-  const slashIndex = selector.indexOf("/");
-  if (slashIndex === -1) return null;
-
-  const prefix = selector.slice(0, slashIndex);
-  const modelId = selector.slice(slashIndex + 1);
-
-  try {
-    const provider = getProviderByPrefix(prefix);
-    if (!provider) return null;
-
-    const model = getModelByProviderAndModelId(provider.id, modelId);
-    if (!model) return null;
-
-    return {
-      contextWindow: model.contextLength ?? undefined,
-      maxTokens: model.maxOutputTokens ?? undefined,
-    };
-  } catch {
-    // DB unavailable or lookup failed — fall back to Pi's own defaults
-    // rather than blocking the whole apply().
-    return null;
-  }
-}
-
-function buildModelEntry(id: string): PiModelEntry {
+function buildModelEntry(id: string, previous?: PiModelEntry): PiModelEntry {
   const limits = resolveModelLimits(id);
-  return {
-    id,
-    contextWindow: limits?.contextWindow,
-    maxTokens: limits?.maxTokens,
-  };
+  const entry: PiModelEntry = { input: ["text", "image"], ...previous, id };
+  if (limits?.contextWindow) entry.contextWindow = limits.contextWindow;
+  if (limits?.maxTokens) entry.maxTokens = limits.maxTokens;
+  return entry;
 }
 
 interface PiProviderConfig {
@@ -82,12 +49,21 @@ interface PiProviderConfig {
   models?: PiModelEntry[];
 }
 
+/** Pi's own override for its agent directory, else ~/.pi/agent. */
+function getAgentDir(): string {
+  const override = (process.env.PI_CODING_AGENT_DIR ?? "")
+    .trim()
+    .replace(/^~(?=$|[\\/])/, homedirPath());
+  // A relative path would resolve against the server's cwd, not Pi's.
+  return isAbsolute(override) ? override : homedirPath(".pi", "agent");
+}
+
 function getModelsConfigPath(): string {
-  return homedirPath(".pi", "agent", "models.json");
+  return join(getAgentDir(), "models.json");
 }
 
 function getSettingsConfigPath(): string {
-  return homedirPath(".pi", "agent", "settings.json");
+  return join(getAgentDir(), "settings.json");
 }
 
 function getConfigPath(): string {
@@ -149,7 +125,12 @@ function apply(args: ToolApplyArgs): void {
     ...existing,
     baseUrl: args.baseUrl,
     api: existing.api ?? "openai-completions",
-    models: (args.models ?? []).map(buildModelEntry),
+    models: (args.models ?? []).map((id) =>
+      buildModelEntry(
+        id,
+        existing.models?.find((m) => m.id === id),
+      ),
+    ),
   };
 
   // apiKey: only touch when explicitly sent — empty string clears the saved key.
@@ -196,10 +177,12 @@ function remove(): void {
   const modelsConfig = readJsonc(modelsPath);
   const providers = (modelsConfig.providers ?? {}) as Record<string, unknown>;
 
-  delete providers[PROVIDER_KEY];
-  if (Object.keys(providers).length === 0) delete modelsConfig.providers;
-  else modelsConfig.providers = providers;
-  writeJson(modelsPath, modelsConfig);
+  // Broken JSON reads as an empty config, which has nothing of ours in it.
+  if (PROVIDER_KEY in providers) {
+    delete providers[PROVIDER_KEY];
+    if (Object.keys(providers).length === 0) delete modelsConfig.providers;
+    writeJson(modelsPath, modelsConfig);
+  }
 
   const settingsPath = getSettingsConfigPath();
   const settings = readJsonc(settingsPath);

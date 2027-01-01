@@ -144,7 +144,8 @@ The router protects upstreams at two levels:
 2. **Per-account** (cooldown): a failed account is skipped for a computed
    window (rate limit → exponential backoff capped at 4 min, server error →
    10 s, auth → 5 min, all floored by `Retry-After`), then reused
-   automatically.
+   automatically. A request the upstream rejects as invalid (bad parameter,
+   context too long) causes no cooldown and returns the upstream's status.
 
 See [`docs/retry.md`](docs/retry.md) for the complete design, tuning knobs,
 and how to reproduce each behavior with the test suite.

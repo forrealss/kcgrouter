@@ -1,6 +1,12 @@
-import { expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import type { CanonicalRequest } from "../../types";
 import { kiroAdapter } from "../adapter";
+import { convertTools, normalizeModelId } from "../schema";
+
+const realFetch = globalThis.fetch;
+afterEach(() => {
+  globalThis.fetch = realFetch;
+});
 
 /**
  * Captures the JSON body the adapter sends upstream so payload shape can be
@@ -480,7 +486,7 @@ test("images in earlier user turns stay on their history turn", async () => {
   ).toBeUndefined();
 });
 
-test("remote http image URLs are skipped (Kiro only accepts bytes)", async () => {
+test("remote http image URLs are replaced by a note (Kiro only accepts bytes)", async () => {
   const payload = await buildPayload({
     stream: false,
     messages: [
@@ -495,52 +501,49 @@ test("remote http image URLs are skipped (Kiro only accepts bytes)", async () =>
   });
   const current = conversationState(payload).currentMessage as KiroImageTurn;
   expect(current.userInputMessage?.images).toBeUndefined();
+  expect(current.userInputMessage?.content).toBe(
+    "hi\n\n[1 image(s) omitted: only inline base64 images are supported]",
+  );
 });
 
-test("images inside tool_result content are attached and not leaked as text", async () => {
-  const payload = await buildPayload({
-    stream: false,
-    messages: [
-      { role: "user", content: [{ type: "text", text: "screenshot" }] },
-      {
-        role: "assistant",
-        content: [
-          { type: "tool_call", id: "t1", name: "screenshot", arguments: {} },
-        ],
-      },
-      {
-        role: "user",
-        content: [
-          {
-            type: "tool_result",
-            toolCallId: "t1",
-            content: [
-              { type: "text", text: "done" },
-              {
-                type: "image",
-                source: {
-                  type: "base64",
-                  media_type: "image/png",
-                  data: "AAAA",
-                },
-              },
-            ] as unknown as string,
-          },
-        ],
-      },
-    ],
-  });
-  const current = conversationState(payload).currentMessage as KiroImageTurn &
-    KiroUserMessage;
-  expect(current.userInputMessage?.images).toEqual([
-    { format: "png", source: { bytes: "AAAA" } },
-  ]);
-  const tr =
-    current.userInputMessage?.userInputMessageContext?.toolResults?.[0];
-  expect(JSON.stringify(tr?.content)).not.toContain("AAAA");
-});
+test.each(["user", "tool"] as const)(
+  "images next to a tool result in a %s message are attached",
+  async (role) => {
+    const payload = await buildPayload({
+      stream: false,
+      messages: [
+        { role: "user", content: [{ type: "text", text: "screenshot" }] },
+        {
+          role: "assistant",
+          content: [
+            { type: "tool_call", id: "t1", name: "screenshot", arguments: {} },
+          ],
+        },
+        {
+          role,
+          content: [
+            {
+              type: "tool_result",
+              toolCallId: "t1",
+              content: "done\n[image attached]",
+            },
+            { type: "image", image: "data:image/png;base64,AAAA" },
+          ],
+        },
+      ],
+    });
+    const current = conversationState(payload).currentMessage as KiroImageTurn &
+      KiroUserMessage;
+    expect(current.userInputMessage?.images).toEqual([
+      { format: "png", source: { bytes: "AAAA" } },
+    ]);
+    const tr =
+      current.userInputMessage?.userInputMessageContext?.toolResults?.[0];
+    expect(JSON.stringify(tr?.content)).not.toContain("AAAA");
+  },
+);
 
-test("non-Claude models never receive images", async () => {
+test("models without image input get a note instead", async () => {
   const payload = await buildPayloadFor(
     {
       stream: false,
@@ -558,4 +561,381 @@ test("non-Claude models never receive images", async () => {
   );
   const current = conversationState(payload).currentMessage as KiroImageTurn;
   expect(current.userInputMessage?.images).toBeUndefined();
+  expect(current.userInputMessage?.content).toBe(
+    "hi\n\n[1 image(s) omitted: this model does not accept images]",
+  );
+});
+
+test("kimi-k3 receives images", async () => {
+  const payload = await buildPayloadFor(
+    {
+      stream: false,
+      messages: [
+        {
+          role: "user",
+          content: [{ type: "image", image: "data:image/png;base64,AAAA" }],
+        },
+      ],
+    },
+    "kimi-k3",
+  );
+  const current = conversationState(payload).currentMessage as KiroImageTurn;
+  expect(current.userInputMessage?.images).toHaveLength(1);
+  expect(current.userInputMessage?.content).toBe("");
+});
+
+// --- History pairing ---
+
+type Messages = CanonicalRequest["messages"];
+
+const user = (text: string): Messages[number] => ({
+  role: "user",
+  content: [{ type: "text", text }],
+});
+const assistant = (text: string): Messages[number] => ({
+  role: "assistant",
+  content: [{ type: "text", text }],
+});
+const calls = (...ids: string[]): Messages[number] => ({
+  role: "assistant",
+  content: ids.map((id) => ({
+    type: "tool_call",
+    id,
+    name: "bash",
+    arguments: "{}",
+  })),
+});
+const result = (
+  id: string,
+  content: string,
+  isError?: boolean,
+): Messages[number] => ({
+  role: "user",
+  content: [{ type: "tool_result", toolCallId: id, content, isError }],
+});
+
+async function turnsFor(messages: Messages) {
+  const state = conversationState(
+    await buildPayload({ stream: false, messages }),
+  );
+  return [...state.history, state.currentMessage].map((turn) => ({
+    user: turn.userInputMessage?.content,
+    results: turn.userInputMessage?.userInputMessageContext?.toolResults?.map(
+      (r) => r.toolUseId,
+    ),
+    assistant: (turn.assistantResponseMessage as { content?: string })?.content,
+    uses: turn.assistantResponseMessage?.toolUses?.map((u) => u.toolUseId),
+  }));
+}
+
+describe("history pairing", () => {
+  test("results split over two user messages stay paired", async () => {
+    const turns = await turnsFor([
+      user("go"),
+      calls("a", "b"),
+      result("a", "out-a"),
+      result("b", "out-b"),
+    ]);
+    expect(turns).toHaveLength(3);
+    expect(turns[1]?.uses).toEqual(["a", "b"]);
+    expect(turns[2]?.results).toEqual(["a", "b"]);
+  });
+
+  test("a call without a result becomes text", async () => {
+    const turns = await turnsFor([
+      user("go"),
+      calls("a", "b"),
+      result("a", "out-a"),
+    ]);
+    expect(turns[1]?.uses).toEqual(["a"]);
+    expect(turns[1]?.assistant).toBe("[Tool call: bash({})]");
+    expect(turns[2]?.results).toEqual(["a"]);
+  });
+
+  test("a trailing unanswered call becomes text", async () => {
+    const turns = await turnsFor([user("go"), calls("a")]);
+    expect(turns[1]?.uses).toBeUndefined();
+    expect(turns[1]?.assistant).toBe("[Tool call: bash({})]");
+    expect(turns[2]?.user).toBe("...");
+  });
+
+  test("a stray result is inlined while the valid one stays structured", async () => {
+    const turns = await turnsFor([
+      user("go"),
+      calls("a"),
+      result("a", "out-a"),
+      result("ghost", "boo"),
+    ]);
+    expect(turns[2]?.results).toEqual(["a"]);
+    expect(turns[2]?.user).toBe("[Tool Result (ghost)]\nboo");
+  });
+
+  test("adjacent turns of one role are merged", async () => {
+    const turns = await turnsFor([
+      user("one"),
+      user("two"),
+      assistant("three"),
+      assistant("four"),
+      user("five"),
+    ]);
+    expect(turns.map((t) => t.user ?? t.assistant)).toEqual([
+      "one\n\ntwo",
+      "three\n\nfour",
+      "five",
+    ]);
+  });
+
+  test("tool output is sent once", async () => {
+    const payload = await buildPayload({
+      stream: false,
+      messages: [user("go"), calls("a"), result("a", "UNIQUE-OUTPUT")],
+    });
+    expect(JSON.stringify(payload).split("UNIQUE-OUTPUT")).toHaveLength(2);
+    expect(
+      conversationState(payload).currentMessage.userInputMessage?.content,
+    ).toBe("");
+  });
+
+  test("unparsable tool arguments become an empty object", async () => {
+    const payload = await buildPayload({
+      stream: false,
+      messages: [
+        user("go"),
+        {
+          role: "assistant",
+          content: [
+            { type: "tool_call", id: "a", name: "bash", arguments: '{"x' },
+          ],
+        },
+        result("a", "out"),
+      ],
+    });
+    expect(
+      conversationState(payload).history[1]?.assistantResponseMessage
+        ?.toolUses?.[0]?.input,
+    ).toEqual({});
+  });
+
+  test("an assistant-first conversation keeps the system prompt", async () => {
+    const turns = await turnsFor([
+      { role: "system", content: [{ type: "text", text: "SYS" }] },
+      assistant("I begin"),
+    ]);
+    expect(turns[0]?.user).toContain("SYS");
+    expect(turns[1]?.assistant).toBe("I begin");
+  });
+
+  test("failed tool results are reported as errors", async () => {
+    const payload = await buildPayload({
+      stream: false,
+      messages: [
+        user("go"),
+        calls("a", "b"),
+        result("a", "boom", true),
+        result("b", "fine"),
+      ],
+    });
+    expect(
+      conversationState(
+        payload,
+      ).currentMessage.userInputMessage?.userInputMessageContext?.toolResults?.map(
+        (r) => r.status,
+      ),
+    ).toEqual(["error", "success"]);
+  });
+});
+
+// --- Tools ---
+
+const specOf = (parameters: unknown, extra = {}) =>
+  convertTools([{ name: "t", parameters, ...extra }])[0]?.toolSpecification as {
+    description: string;
+    inputSchema: { json: Record<string, unknown> };
+  };
+
+describe("tool specs", () => {
+  test("parameters named like stripped keywords survive", () => {
+    const properties = {
+      not: { type: "string" },
+      if: { type: "string" },
+      $ref: { type: "string" },
+    };
+    expect(
+      specOf({ type: "object", properties, required: ["not"] }).inputSchema
+        .json,
+    ).toEqual({ type: "object", properties, required: ["not"] });
+  });
+
+  test("root unions are flattened into one object schema", () => {
+    const a = { type: "string" };
+    const branch = (name: string) => ({
+      properties: { id: a, [name]: a },
+      required: ["id", name],
+    });
+    expect(
+      specOf({ anyOf: [branch("x"), branch("y")] }).inputSchema.json,
+    ).toEqual({
+      type: "object",
+      properties: { id: a, x: a, y: a },
+      required: ["id"],
+    });
+    expect(
+      specOf({ allOf: [branch("x"), branch("y")] }).inputSchema.json.required,
+    ).toEqual(["id", "x", "y"]);
+  });
+
+  test("required only lists declared parameters", () => {
+    expect(
+      specOf({ properties: { a: {} }, required: ["a", "gone"] }).inputSchema
+        .json.required,
+    ).toEqual(["a"]);
+  });
+
+  test("long descriptions are truncated", () => {
+    expect(
+      specOf({}, { description: "x".repeat(12_000) }).description,
+    ).toHaveLength(10_000);
+  });
+
+  test("a long tool name is the same in the spec and in history", async () => {
+    const name = `mcp__server__${"x".repeat(62)}`;
+    const messages: Messages = [
+      user("go"),
+      {
+        role: "assistant",
+        content: [{ type: "tool_call", id: "a", name, arguments: {} }],
+      },
+      result("a", "out"),
+    ];
+    // Declared by the client, then synthesized from history.
+    for (const tools of [[{ name }], undefined]) {
+      const state = conversationState(
+        await buildPayload({ stream: false, messages, tools }),
+      );
+      const wire =
+        state.currentMessage.userInputMessage?.userInputMessageContext
+          ?.tools?.[0]?.toolSpecification?.name;
+      expect(wire?.length).toBe(64);
+      expect(
+        state.history[1]?.assistantResponseMessage?.toolUses?.[0]?.name,
+      ).toBe(wire);
+    }
+  });
+});
+
+// --- Model ids, limits and effort ---
+
+test.each([
+  ["claude-sonnet-4-5", "claude-sonnet-4.5"],
+  ["claude-sonnet-4-5-20250929", "claude-sonnet-4.5"],
+  ["claude-opus-4-20250514", "claude-opus-4"],
+  ["claude-opus-5-5", "claude-opus-5.5"],
+  ["MiniMax-M2.5", "minimax-m2.5"],
+  ["claude-sonnet-5", "claude-sonnet-5"],
+  ["claude-sonnet-4.5", "claude-sonnet-4.5"],
+  ["gpt-5.6-sol", "gpt-5.6-sol"],
+  ["qwen3-coder-next", "qwen3-coder-next"],
+  ["auto", "auto"],
+])("model id %s is sent as %s", (model, expected) => {
+  expect(normalizeModelId(model)).toBe(expected);
+});
+
+test.each([
+  [undefined, 32_000],
+  [0, 32_000],
+  [1, 1],
+  [100_000, 64_000],
+])("maxTokens %p is sent as %p", async (maxTokens, expected) => {
+  const payload = await buildPayload({
+    stream: false,
+    messages: [user("hi")],
+    maxTokens,
+  });
+  expect(payload.inferenceConfig).toEqual({ maxTokens: expected });
+});
+
+describe("reasoning effort", () => {
+  const claude = (effort: string) => ({
+    output_config: { effort },
+    thinking: { type: "adaptive", display: "summarized" },
+  });
+  const native = (effort: string) => ({ reasoning: { effort } });
+
+  test.each([
+    ["claude-sonnet-5", "high", claude("high")],
+    ["claude-opus-5-5", "minimal", claude("low")],
+    ["claude-opus-4.8", "xhigh", claude("xhigh")],
+    ["claude-opus-4.6", "xhigh", claude("high")],
+    ["gpt-5.6-sol", "max", native("max")],
+    ["gpt-5.6-sol", "none", native("none")],
+    ["amazon-ergo", "low", native("low")],
+    ["claude-sonnet-5", "none", undefined],
+    ["claude-sonnet-5", "bogus", undefined],
+    ["claude-sonnet-5", undefined, undefined],
+    ["claude-sonnet-4.5", "high", undefined],
+    ["claude-haiku-5.5", "high", undefined],
+    ["glm-5", "high", undefined],
+  ])("%s with effort %p", async (model, reasoningEffort, expected) => {
+    const payload = await buildPayloadFor(
+      {
+        stream: false,
+        messages: [user("hi")],
+        temperature: 0.5,
+        reasoningEffort,
+      },
+      model,
+    );
+    expect(payload.additionalModelRequestFields).toEqual(expected);
+    // Adaptive thinking and a temperature are mutually exclusive.
+    expect(payload.inferenceConfig).toEqual({
+      maxTokens: 32_000,
+      ...(expected ? {} : { temperature: 0.5 }),
+    });
+  });
+});
+
+// --- Endpoint and identity ---
+
+describe("request target", () => {
+  async function capture(baseUrl?: string) {
+    let url = "";
+    let headers = new Headers();
+    globalThis.fetch = (async (input: string, init: RequestInit) => {
+      url = input;
+      headers = new Headers(init.headers);
+      return new Response("{}", { status: 400 });
+    }) as unknown as typeof fetch;
+    await kiroAdapter
+      .send(
+        { stream: false, messages: [user("hi")] },
+        { apiKey: "SECRET", accountId: "acc" },
+        "claude-sonnet-5",
+        baseUrl,
+      )
+      .catch(() => {});
+    return { url, headers };
+  }
+
+  test("defaults to the Amazon Q host and respects a base URL", async () => {
+    expect((await capture()).url).toBe(
+      "https://q.us-east-1.amazonaws.com/generateAssistantResponse",
+    );
+    expect((await capture("https://q.eu-central-1.amazonaws.com/")).url).toBe(
+      "https://q.eu-central-1.amazonaws.com/generateAssistantResponse",
+    );
+  });
+
+  test("identifies as a supported Kiro IDE version", async () => {
+    const { headers } = await capture();
+    const ua = headers.get("user-agent") ?? "";
+    const version = /KiroIDE-(\d+\.\d+\.\d+)$/.exec(ua)?.[1] ?? "";
+    // 0.12.291 is the newest release Kiro has announced a cut-off for.
+    expect(Bun.semver.order(version, "0.12.291")).toBe(1);
+    expect(ua).toContain("api/codewhispererstreaming#1.0.0 m/E ");
+    expect(headers.get("x-amz-user-agent")).toEndWith(`KiroIDE-${version}`);
+    expect(headers.get("tokentype")).toBe("API_KEY");
+
+    const withKey = [...headers].filter(([, v]) => v.includes("SECRET"));
+    expect(withKey.map(([k]) => k)).toEqual(["authorization"]);
+  });
 });

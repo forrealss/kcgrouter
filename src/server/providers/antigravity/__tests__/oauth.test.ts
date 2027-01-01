@@ -1,11 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { connect } from "bun";
+import { ANTIGRAVITY_USER_AGENT } from "../config";
 import {
   buildAuthUrl,
   exchangeCodeForTokens,
   getOAuthClientMetadata,
   OAUTH_CALLBACK_PORT,
   refreshAccessToken,
+  resolveProjectId,
   startBoundCallbackServer,
 } from "../oauth";
 
@@ -267,5 +269,83 @@ describe("antigravity oauth — bound callback server", () => {
     await expect(cb.waitForCode()).rejects.toThrow(
       "OAuth error: access_denied",
     );
+  });
+});
+
+describe("antigravity oauth — project resolution", () => {
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  /** Answers each Cloud Code method with its bodies in turn. */
+  function stubCloudCode(answers: {
+    loadCodeAssist: unknown[];
+    onboardUser?: unknown[];
+  }) {
+    const calls: { method: string; body: Record<string, unknown> }[] = [];
+    globalThis.fetch = (async (url: string, init: RequestInit) => {
+      const method = url.split(":").at(-1) as keyof typeof answers;
+      calls.push({ method, body: JSON.parse(String(init.body)) });
+      expect(new Headers(init.headers).get("user-agent")).toBe(
+        ANTIGRAVITY_USER_AGENT,
+      );
+      return Response.json(answers[method]?.shift() ?? {});
+    }) as unknown as typeof fetch;
+    return calls;
+  }
+
+  test("uses an existing project without onboarding", async () => {
+    const calls = stubCloudCode({
+      loadCodeAssist: [{ cloudaicompanionProject: { id: " proj-1 " } }],
+    });
+    expect(await resolveProjectId("tok")).toBe("proj-1");
+    expect(calls).toHaveLength(1);
+  });
+
+  test("onboards until done, on the account's own tier", async () => {
+    const calls = stubCloudCode({
+      loadCodeAssist: [
+        {
+          paidTier: { id: "g1-pro" },
+          currentTier: { id: "free-tier" },
+          allowedTiers: [{ id: "standard-tier", isDefault: true }],
+        },
+      ],
+      onboardUser: [
+        { done: false },
+        { done: true, response: { cloudaicompanionProject: "new-proj" } },
+      ],
+    });
+    expect(await resolveProjectId("tok")).toBe("new-proj");
+    expect(calls.map((c) => c.method)).toEqual([
+      "loadCodeAssist",
+      "onboardUser",
+      "onboardUser",
+    ]);
+    expect(calls[1]?.body.tier_id).toBe("g1-pro");
+  });
+
+  test("gives up when onboarding ends without a project", async () => {
+    const calls = stubCloudCode({
+      loadCodeAssist: [{}, {}],
+      onboardUser: [{ done: true }],
+    });
+    expect(await resolveProjectId("tok")).toBeUndefined();
+    expect(calls).toHaveLength(3);
+    expect(calls[1]?.body.tier_id).toBe("legacy-tier");
+  });
+
+  test("stops polling when the caller's deadline passes", async () => {
+    stubCloudCode({
+      loadCodeAssist: [{}],
+      onboardUser: [{ done: false }, { done: false }],
+    });
+    const startedAt = Date.now();
+    expect(
+      await resolveProjectId("tok", AbortSignal.timeout(50)),
+    ).toBeUndefined();
+    expect(Date.now() - startedAt).toBeLessThan(1_000);
   });
 });

@@ -11,10 +11,17 @@
  * Concurrency: concurrent requests racing on the same expiring account all
  * share one in-flight refresh promise, and a just-refreshed token is reused
  * within a small clock-skew window instead of refreshing again.
+ *
+ * An account whose login could not find its Cloud Code project is looked up
+ * again here, because Google serves nothing without one.
  */
 
 import { get, run } from "../../db/client";
-import { refreshAccessToken } from "../providers/antigravity/oauth";
+import {
+  type AntigravityCredential,
+  refreshAccessToken,
+  resolveProjectId,
+} from "../providers/antigravity/oauth";
 import { decrypt, encrypt } from "./crypto.service";
 import * as EventBus from "./event-bus";
 
@@ -29,7 +36,14 @@ const REFRESH_LEAD_MS = 300_000;
 /** A token freshly written by another request within this window is reused. */
 const CLOCK_SKEW_MS = 5_000;
 
+/** A request waits at most this long for a missing project to be found. */
+const PROJECT_DISCOVERY_TIMEOUT_MS = 9_000;
+const PROJECT_RETRY_MS = 5 * 60_000;
+
 const inflightRefreshes = new Map<string, Promise<void>>();
+const inflightDiscoveries = new Map<string, Promise<string | undefined>>();
+/** Account id → time before which a failed discovery is not repeated. */
+const discoveryRetryAt = new Map<string, number>();
 
 interface OAuthAccountRow {
   id: string;
@@ -109,83 +123,87 @@ export function storeOAuthTokens(
   EventBus.publish("account:recovered", { accountId });
 }
 
-/**
- * Refresh the access token if needed, deduplicating concurrent callers.
- * Returns the (possibly updated) decrypted credential, or null when the
- * account has no OAuth data and no refresh is possible.
- */
-export async function ensureFreshAccessToken(
-  accountId: string,
-): Promise<{ apiKey: string; projectId?: string; email?: string } | null> {
-  const row = get<OAuthAccountRow>(
+function readRow(accountId: string): OAuthAccountRow | undefined | null {
+  return get<OAuthAccountRow>(
     "SELECT id, credential_enc, oauth_enc, oauth_expires_at FROM provider_accounts WHERE id = ?",
     accountId,
   );
+}
+
+/** Find and store a missing project; concurrent callers share one lookup. */
+function discoverProjectId(
+  accountId: string,
+  accessToken: string,
+): Promise<string | undefined> {
+  const inflight = inflightDiscoveries.get(accountId);
+  if (inflight) return inflight;
+  if (Date.now() < (discoveryRetryAt.get(accountId) ?? 0)) {
+    return Promise.resolve(undefined);
+  }
+
+  const discovery = (async () => {
+    const projectId = await resolveProjectId(
+      accessToken,
+      AbortSignal.timeout(PROJECT_DISCOVERY_TIMEOUT_MS),
+    );
+    if (!projectId) {
+      discoveryRetryAt.set(accountId, Date.now() + PROJECT_RETRY_MS);
+      return undefined;
+    }
+    discoveryRetryAt.delete(accountId);
+    // Re-read: a token refresh may have rewritten the blob in the meantime.
+    const blob = parseOAuthBlob(readRow(accountId)?.oauth_enc ?? null);
+    if (blob) {
+      run(
+        "UPDATE provider_accounts SET oauth_enc = ? WHERE id = ?",
+        serializeOAuthBlob({ ...blob, projectId }),
+        accountId,
+      );
+    }
+    return projectId;
+  })().finally(() => inflightDiscoveries.delete(accountId));
+
+  inflightDiscoveries.set(accountId, discovery);
+  return discovery;
+}
+
+/**
+ * Refresh the access token if needed, deduplicating concurrent callers.
+ * Returns the (possibly updated) decrypted credential, or null when the
+ * account does not exist. Accounts without OAuth data get their stored
+ * credential back.
+ */
+export async function ensureFreshAccessToken(
+  accountId: string,
+): Promise<AntigravityCredential | null> {
+  let row = readRow(accountId);
   if (!row) return null;
 
   const blob = parseOAuthBlob(row.oauth_enc);
   if (!blob) {
     // Not an OAuth account (or unrecoverable blob) — use the stored credential.
-    return { apiKey: decrypt(row.credential_enc) };
+    return { apiKey: decrypt(row.credential_enc), accountId };
   }
 
-  const projectId = blob.projectId;
-
-  if (!shouldRefresh(row)) {
-    // Fresh enough — but if another request refreshed it seconds ago, prefer
-    // the newer row so we don't stampede on the exact expiry boundary.
-    if (inflightRefreshes.has(accountId)) {
-      await inflightRefreshes.get(accountId);
-      const updated = get<OAuthAccountRow>(
-        "SELECT id, credential_enc, oauth_enc, oauth_expires_at FROM provider_accounts WHERE id = ?",
-        accountId,
-      );
-      if (updated) {
-        return {
-          apiKey: decrypt(updated.credential_enc),
-          projectId: parseOAuthBlob(updated.oauth_enc)?.projectId,
-        };
-      }
-    }
-    return { apiKey: decrypt(row.credential_enc), projectId };
+  let refresh = inflightRefreshes.get(accountId);
+  if (!refresh && shouldRefresh(row)) {
+    refresh = (async () => {
+      const tokens = await refreshAccessToken(blob.refreshToken);
+      storeOAuthTokens(accountId, tokens);
+    })().finally(() => inflightRefreshes.delete(accountId));
+    inflightRefreshes.set(accountId, refresh);
+  }
+  if (refresh) {
+    await refresh;
+    row = readRow(accountId);
+    if (!row) return null;
   }
 
-  const inflight = inflightRefreshes.get(accountId);
-  if (inflight) {
-    await inflight;
-    const updated = get<OAuthAccountRow>(
-      "SELECT id, credential_enc, oauth_enc, oauth_expires_at FROM provider_accounts WHERE id = ?",
-      accountId,
-    );
-    if (updated) {
-      return {
-        apiKey: decrypt(updated.credential_enc),
-        projectId: parseOAuthBlob(updated.oauth_enc)?.projectId,
-      };
-    }
-  }
-
-  const refreshPromise = (async () => {
-    const tokens = await refreshAccessToken(blob.refreshToken);
-    storeOAuthTokens(accountId, tokens, {
-      email: blob.email,
-      projectId: blob.projectId,
-    });
-  })();
-
-  inflightRefreshes.set(accountId, refreshPromise);
-  try {
-    await refreshPromise;
-  } finally {
-    inflightRefreshes.delete(accountId);
-  }
-
-  const updated = get<OAuthAccountRow>(
-    "SELECT id, credential_enc, oauth_enc, oauth_expires_at FROM provider_accounts WHERE id = ?",
-    accountId,
-  );
-  if (!updated) return null;
-  return { apiKey: decrypt(updated.credential_enc), projectId };
+  const apiKey = decrypt(row.credential_enc);
+  const projectId =
+    parseOAuthBlob(row.oauth_enc)?.projectId ??
+    (await discoverProjectId(accountId, apiKey));
+  return { apiKey, accountId, projectId };
 }
 
 /** Best-effort check whether an account row carries OAuth data. */

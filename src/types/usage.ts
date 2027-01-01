@@ -60,12 +60,7 @@ export interface UsageRecord {
  * src/server/services/usage-recorder.service.ts — the server owns the ORDER BY.
  */
 export type HistorySort =
-  | "newest"
-  | "oldest"
-  | "slowest"
-  | "fastest"
-  | "costliest"
-  | "most-tokens";
+  "newest" | "oldest" | "slowest" | "fastest" | "costliest" | "most-tokens";
 
 export interface HistoryFilters {
   providerAccountId: string;

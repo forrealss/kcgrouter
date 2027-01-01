@@ -1,12 +1,14 @@
 /**
- * Kiro streaming response handler.
+ * Kiro response handler, used for streaming and non-streaming requests.
  *
  * Kiro uses AWS EventStream (binary frames) instead of SSE. The connection
  * stays open after the turn ends, so termination is detected by specific
  * frame types (metadataEvent, meteringEvent, messageStopEvent) rather than EOF.
  */
-import type { CanonicalStreamChunk } from "../types";
-import { ByteQueue, parseEventFrame } from "./eventstream";
+import type { ChunkSink } from "../helpers";
+import { ProviderError } from "../retry";
+import type { CanonicalFinishReason, CanonicalStreamChunk } from "../types";
+import { ByteQueue, type EventFrame, parseEventFrame } from "./eventstream";
 import { extractReasoningText } from "./reasoning";
 import {
   flushPendingThinking,
@@ -16,98 +18,157 @@ import {
 import { KIRO_DEBUG } from "./types";
 import {
   estimateKiroUsage,
+  type KiroTokenUsage,
   parseKiroMetering,
   parseKiroTokenUsage,
 } from "./usage";
 
-type Ctl = ReadableStreamDefaultController<CanonicalStreamChunk>;
+/** How long to wait for a usage frame that trails the terminal one. */
+const TRAILER_WAIT_MS = 500;
+
+/** Prelude (12 bytes) plus message CRC (4 bytes). */
+const MIN_FRAME_LENGTH = 16;
+const MAX_FRAME_LENGTH = 16 * 1024 * 1024;
+
+const EOF = { done: true, value: undefined } as const;
+
+export interface KiroStreamOptions {
+  /** Used for the token-usage fallback estimate. */
+  contextWindow?: number;
+  /** Wire tool name to the client's name. */
+  toolNames?: Map<string, string>;
+}
 
 /** State shared across frame handling, queue draining, and finalization. */
 interface StreamState {
   queue: ByteQueue;
   thinkingState: KiroThinkingState;
-  usage: { inputTokens: number; outputTokens: number };
+  toolNames: Map<string, string>;
+  usage: KiroTokenUsage | null;
   contextUsagePercentage: number;
   outputChars: number;
-  closed: boolean;
   stopSeen: boolean;
+  meteringSeen: boolean;
+  stopReason: string;
   startedTools: Set<string>;
+  anonymousTools: number;
   bufferedObjectArgs: Map<string, string>;
   emittedToolArgs: Map<string, string>;
 }
 
+function emitText(state: StreamState, sink: ChunkSink, text: string): void {
+  if (!text) return;
+  state.outputChars += text.length;
+  sink.enqueue({ delta: text });
+}
+
+function emitReasoning(
+  state: StreamState,
+  sink: ChunkSink,
+  text: string,
+): void {
+  if (!text) return;
+  state.outputChars += text.length;
+  sink.enqueue({ reasoning: text });
+}
+
+function emitToolArgs(
+  state: StreamState,
+  sink: ChunkSink,
+  toolCallId: string,
+  args: string,
+): void {
+  if (!args) return;
+  state.outputChars += args.length;
+  state.emittedToolArgs.set(
+    toolCallId,
+    (state.emittedToolArgs.get(toolCallId) ?? "") + args,
+  );
+  sink.enqueue({ toolCallDelta: { toolCallId, arguments: args } });
+}
+
 /** Emits buffered object-form tool arguments, skipping anything already sent. */
-function flushBufferedToolArgs(state: StreamState, controller: Ctl): void {
-  if (state.bufferedObjectArgs.size === 0) return;
+function flushBufferedToolArgs(state: StreamState, sink: ChunkSink): void {
   for (const [toolCallId, canonical] of state.bufferedObjectArgs) {
-    if (canonical && canonical !== state.emittedToolArgs.get(toolCallId)) {
-      controller.enqueue({
-        toolCallDelta: { toolCallId, arguments: canonical },
-      });
-      state.emittedToolArgs.set(toolCallId, canonical);
+    if (canonical !== state.emittedToolArgs.get(toolCallId)) {
+      emitToolArgs(state, sink, toolCallId, canonical);
     }
   }
   state.bufferedObjectArgs.clear();
 }
 
-/** Processes one decoded frame. Returns true when the turn is complete. */
+/**
+ * Throws for a failure frame. An `exception` frame names its type in
+ * `:exception-type`, an `error` frame uses `:error-code` and `:error-message`.
+ */
+function throwOnFailureFrame({ headers, payload }: EventFrame): void {
+  const messageType = headers[":message-type"];
+  const code = headers[":exception-type"] || headers[":error-code"];
+  if (messageType !== "exception" && messageType !== "error" && !code) return;
+
+  const status = code?.includes("Throttl")
+    ? 429
+    : code?.includes("Validation")
+      ? 400
+      : code?.includes("ServiceUnavailable")
+        ? 503
+        : 502;
+  const message =
+    headers[":error-message"] ||
+    payload?.message ||
+    payload?.Message ||
+    "stream failed";
+  throw new ProviderError(
+    "Kiro",
+    status,
+    `${code ?? "unknown error"}: ${message}`,
+    null,
+    0,
+  );
+}
+
+function readStopReason(payload: EventFrame["payload"]): string {
+  const nested = (payload?.metadataEvent ?? payload?.messageStopEvent) as
+    | { stopReason?: unknown }
+    | undefined;
+  const reason = payload?.stopReason ?? nested?.stopReason;
+  return typeof reason === "string" ? reason.toUpperCase() : "";
+}
+
+/** Processes one decoded frame. */
 function handleFrame(
   state: StreamState,
-  frame: NonNullable<ReturnType<typeof parseEventFrame>>,
-  controller: Ctl,
-): boolean {
+  frame: EventFrame,
+  sink: ChunkSink,
+): void {
+  throwOnFailureFrame(frame);
+
   const eventType = frame.headers[":event-type"] ?? "";
   const payload = frame.payload;
 
-  // An upstream exception frame ends the turn.
-  const messageType = frame.headers[":message-type"];
-  const exceptionType = frame.headers[":exception-type"];
-  if (messageType === "exception" || exceptionType) {
-    const detail =
-      (payload?.message as string) ??
-      (payload?.Message as string) ??
-      exceptionType ??
-      "unknown error";
-    throw new Error(`Kiro stream exception (${exceptionType}): ${detail}`);
-  }
-
   // Reasoning frames
   if (eventType === "reasoningContentEvent") {
-    const text = extractReasoningText(payload);
-    if (text) {
-      state.outputChars += text.length;
-      controller.enqueue({ reasoning: text });
-    }
-    return false;
+    emitReasoning(state, sink, extractReasoningText(payload));
+    return;
   }
 
   // Assistant content with inline thinking
-  if (eventType === "assistantResponseEvent" && payload) {
-    const rawContent = (payload.content as string) ?? "";
-    if (rawContent) {
-      splitInlineThinking(
-        state.thinkingState,
-        rawContent,
-        (s) => {
-          state.outputChars += s.length;
-          controller.enqueue({ delta: s });
-        },
-        (s) => {
-          state.outputChars += s.length;
-          controller.enqueue({ reasoning: s });
-        },
-      );
-    }
-    return false;
+  if (eventType === "assistantResponseEvent") {
+    splitInlineThinking(
+      state.thinkingState,
+      payload?.content as string | undefined,
+      (s) => emitText(state, sink, s),
+      (s) => emitReasoning(state, sink, s),
+    );
+    return;
   }
 
   // Code events carry plain content
-  if (eventType === "codeEvent" && typeof payload?.content === "string") {
-    if (payload.content) {
-      state.outputChars += payload.content.length;
-      controller.enqueue({ delta: payload.content });
+  if (eventType === "codeEvent") {
+    if (typeof payload?.content === "string") {
+      emitText(state, sink, payload.content);
     }
-    return false;
+    return;
   }
 
   // Tool use events
@@ -115,178 +176,174 @@ function handleFrame(
     const uses = Array.isArray(payload) ? payload : [payload];
 
     for (const use of uses as Array<Record<string, unknown>>) {
-      const toolUseId = (use.toolUseId as string) ?? `tc_${Date.now()}`;
-      const name = (use.name as string) ?? "";
+      const toolCallId =
+        (use.toolUseId as string) ??
+        `tc_${Date.now()}_${state.anonymousTools++}`;
+      const wireName = (use.name as string) ?? "";
       const input = use.input;
 
-      if (!state.startedTools.has(toolUseId)) {
-        state.startedTools.add(toolUseId);
-        controller.enqueue({
-          toolCallStart: { toolCallId: toolUseId, toolName: name },
+      if (!state.startedTools.has(toolCallId)) {
+        state.startedTools.add(toolCallId);
+        state.outputChars += wireName.length;
+        sink.enqueue({
+          toolCallStart: {
+            toolCallId,
+            toolName: state.toolNames.get(wireName) ?? wireName,
+          },
         });
       }
 
       if (typeof input === "string") {
-        if (input) {
-          state.emittedToolArgs.set(
-            toolUseId,
-            (state.emittedToolArgs.get(toolUseId) ?? "") + input,
-          );
-          controller.enqueue({
-            toolCallDelta: { toolCallId: toolUseId, arguments: input },
-          });
-        }
+        // Incremental JSON fragments.
+        emitToolArgs(state, sink, toolCallId, input);
       } else if (input !== null && typeof input === "object") {
-        state.bufferedObjectArgs.set(toolUseId, JSON.stringify(input));
+        // A partial object that grows: only the last one is complete.
+        state.bufferedObjectArgs.set(toolCallId, JSON.stringify(input));
       }
 
-      if (use.stop === true) flushBufferedToolArgs(state, controller);
+      if (use.stop === true) flushBufferedToolArgs(state, sink);
     }
-    return false;
+    return;
   }
 
-  // Token usage events — `metricsEvent`/`usageEvent` are the only frames that
-  // carry real token counts.
-  if (eventType === "metricsEvent" || eventType === "usageEvent") {
-    const usage = parseKiroTokenUsage(eventType, payload);
-    if (usage) {
-      state.usage = usage;
-      if (KIRO_DEBUG) {
-        console.log("[kiro] token usage", JSON.stringify(usage));
-      }
-    }
-    return false;
+  if (eventType === "contextUsageEvent") {
+    const pct = Number(payload?.contextUsagePercentage);
+    if (Number.isFinite(pct)) state.contextUsagePercentage = pct;
+    return;
   }
 
-  // Terminal frames — these end the turn
+  // Kiro meters credits (`usage` + `unit`), not tokens — never read this as
+  // a token count (see usage.ts).
   if (eventType === "meteringEvent") {
-    // Kiro meters credits (`usage` + `unit`), not tokens — never read this as
-    // a token count (see usage.ts).
     const metering = parseKiroMetering(payload);
     if (metering && KIRO_DEBUG) {
       console.log("[kiro] meteringEvent", JSON.stringify(metering));
     }
-    flushBufferedToolArgs(state, controller);
-    state.stopSeen = true;
-    return true;
+    state.meteringSeen = true;
   }
 
+  state.usage = parseKiroTokenUsage(eventType, payload) ?? state.usage;
+
+  // Terminal frames — these end the turn. metadataEvent is the reliable marker
+  // (always present in trailers).
   if (
+    eventType === "metadataEvent" ||
+    eventType === "meteringEvent" ||
     eventType === "messageStopEvent" ||
     eventType === "done" ||
     payload?.messageStopEvent !== undefined
   ) {
-    flushBufferedToolArgs(state, controller);
+    flushBufferedToolArgs(state, sink);
     state.stopSeen = true;
-    return true;
+    state.stopReason = readStopReason(payload) || state.stopReason;
   }
-
-  // metadataEvent is the reliable terminal marker (always present in trailers).
-  if (eventType === "metadataEvent") {
-    flushBufferedToolArgs(state, controller);
-    state.stopSeen = true;
-    return true;
-  }
-
-  if (eventType === "contextUsageEvent" && payload) {
-    const pct = Number(payload.contextUsagePercentage);
-    if (Number.isFinite(pct)) state.contextUsagePercentage = pct;
-    return false;
-  }
-
-  // Trailer frames with no content — consume silently
-  if (eventType === "followupPromptEvent") {
-    return false;
-  }
-
-  return false;
 }
 
-/**
- * Drains every complete frame currently buffered in the queue.
- * Returns true if any frame was terminal.
- */
-function drainQueue(state: StreamState, controller: Ctl): boolean {
-  let terminal = false;
-
-  while (state.queue.length >= 4) {
+/** Handles every complete frame currently buffered in the queue. */
+function drainQueue(state: StreamState, sink: ChunkSink): void {
+  while (true) {
     const totalLength = state.queue.peekUint32BE(0);
-    if (totalLength === null || state.queue.length < totalLength) break;
+    if (totalLength === null) return;
+    if (totalLength < MIN_FRAME_LENGTH || totalLength > MAX_FRAME_LENGTH) {
+      throw new ProviderError(
+        "Kiro",
+        502,
+        "invalid EventStream frame length",
+        null,
+        0,
+      );
+    }
 
     const frameData = state.queue.read(totalLength);
-    if (!frameData) break;
+    if (!frameData) return;
 
     const frame = parseEventFrame(frameData);
-    if (!frame) {
-      if (KIRO_DEBUG) console.log("[kiro] frame parse failed");
-      continue;
-    }
-
     if (KIRO_DEBUG) {
-      console.log("[kiro] frame", JSON.stringify(frame.headers));
+      console.log("[kiro] frame", JSON.stringify(frame?.headers ?? "invalid"));
     }
-
-    if (handleFrame(state, frame, controller)) terminal = true;
+    if (frame) handleFrame(state, frame, sink);
   }
+}
 
-  return terminal;
+function finishReason(state: StreamState): CanonicalFinishReason {
+  switch (state.stopReason) {
+    case "MAX_TOKENS":
+    case "MODEL_CONTEXT_WINDOW_EXCEEDED":
+      return "length";
+    case "CONTENT_FILTERED":
+    case "GUARDRAIL_INTERVENED":
+      return "content_filter";
+    default:
+      return state.startedTools.size > 0 ? "tool_call" : "stop";
+  }
 }
 
 /** Emits trailing thinking text, buffered tool args, and the finish chunk. */
 function finish(
   state: StreamState,
-  reader: ReadableStreamDefaultReader<Uint8Array> | undefined,
-  controller: Ctl,
+  sink: ChunkSink,
   contextWindow: number,
 ): void {
+  if (state.stopReason.startsWith("MALFORMED")) {
+    throw new ProviderError(
+      "Kiro",
+      502,
+      `stopped with ${state.stopReason}`,
+      null,
+      0,
+    );
+  }
+
   flushPendingThinking(
     state.thinkingState,
-    (s) => controller.enqueue({ delta: s }),
-    (s) => controller.enqueue({ reasoning: s }),
+    (s) => emitText(state, sink, s),
+    (s) => emitReasoning(state, sink, s),
   );
-  flushBufferedToolArgs(state, controller);
+  flushBufferedToolArgs(state, sink);
 
-  // Kiro often omits token data entirely; fall back to an estimate from the
-  // context-usage percentage and emitted characters (see usage.ts).
-  const usage =
-    state.usage.inputTokens > 0 || state.usage.outputTokens > 0
-      ? state.usage
-      : estimateKiroUsage(
-          state.contextUsagePercentage,
-          state.outputChars,
-          contextWindow,
-        );
+  if (
+    !state.stopSeen &&
+    state.outputChars === 0 &&
+    state.startedTools.size === 0
+  ) {
+    throw new ProviderError("Kiro", 502, "stream ended early", null, 0);
+  }
 
-  controller.enqueue({
+  sink.enqueue({
     delta: "",
-    finishReason: state.startedTools.size > 0 ? "tool_call" : "stop",
-    usage,
+    finishReason: finishReason(state),
+    usage:
+      state.usage ??
+      estimateKiroUsage(
+        state.contextUsagePercentage,
+        state.outputChars,
+        contextWindow,
+      ),
   });
-
-  state.closed = true;
-  controller.close();
-  reader?.cancel().catch(() => {});
 }
 
-/**
- * Creates a ReadableStream that parses Kiro's binary EventStream frames.
- * `contextWindow` is used for the token-usage fallback estimate.
- */
+/** Creates a ReadableStream that parses Kiro's binary EventStream frames. */
 export function createKiroStream(
   res: Response,
-  contextWindow = 200_000,
+  { contextWindow = 200_000, toolNames = new Map() }: KiroStreamOptions = {},
 ): ReadableStream<CanonicalStreamChunk> {
   const reader = res.body?.getReader();
+  let closed = false;
+  let failure: { error: unknown } | null = null;
+  let trailerDeadline: Promise<typeof EOF> | undefined;
 
   const state: StreamState = {
     queue: new ByteQueue(),
     thinkingState: { thinkingMode: false, pendingTag: "" },
-    usage: { inputTokens: 0, outputTokens: 0 },
+    toolNames,
+    usage: null,
     contextUsagePercentage: 0,
     outputChars: 0,
-    closed: false,
     stopSeen: false,
+    meteringSeen: false,
+    stopReason: "",
     startedTools: new Set(),
+    anonymousTools: 0,
     bufferedObjectArgs: new Map(),
     emittedToolArgs: new Map(),
   };
@@ -295,43 +352,73 @@ export function createKiroStream(
     console.log("[kiro] stream opened", res.status);
   }
 
+  /** The turn is over and nothing worth waiting for is missing. */
+  const isComplete = () =>
+    state.stopSeen &&
+    (state.meteringSeen ||
+      state.usage !== null ||
+      state.contextUsagePercentage > 0);
+
+  const read = async () => {
+    if (!reader) return EOF;
+    if (!state.stopSeen) return reader.read();
+    // The answer is complete and the socket may stay open forever: give the
+    // usage frame a moment, and do not fail the turn if the socket breaks.
+    trailerDeadline ??= Bun.sleep(TRAILER_WAIT_MS).then(() => EOF);
+    return Promise.race([reader.read().catch(() => EOF), trailerDeadline]);
+  };
+
   return new ReadableStream<CanonicalStreamChunk>({
     async pull(controller) {
-      if (state.closed) return;
+      if (failure) throw failure.error;
 
-      if (!reader) {
-        state.closed = true;
-        controller.close();
-        return;
-      }
+      let emitted = false;
+      const sink: ChunkSink = {
+        enqueue(chunk) {
+          emitted = true;
+          controller.enqueue(chunk);
+        },
+      };
 
-      const { done, value } = await reader.read();
-      if (value) state.queue.push(value);
+      try {
+        // The runtime does not call pull() again after a pull that enqueued
+        // nothing, so keep reading until there is output or the stream ends.
+        while (!closed && !emitted) {
+          const { done, value } = await read();
+          if (closed) return; // cancelled meanwhile
+          if (value) state.queue.push(value);
 
-      if (KIRO_DEBUG) {
-        console.log(
-          `[kiro] read done=${done} bytes=${value?.length ?? 0} queued=${state.queue.length}`,
-        );
-      }
+          if (KIRO_DEBUG) {
+            console.log(
+              `[kiro] read done=${done} bytes=${value?.length ?? 0} queued=${state.queue.length}`,
+            );
+          }
 
-      if (drainQueue(state, controller) || state.stopSeen) {
-        if (KIRO_DEBUG) console.log("[kiro] finishing on stop signal");
-        finish(state, reader, controller, contextWindow);
-        return;
-      }
+          drainQueue(state, sink);
 
-      if (done) {
-        if (KIRO_DEBUG) {
-          console.log(
-            `[kiro] finishing on EOF, leftover=${state.queue.length}`,
-          );
+          if (done || isComplete()) {
+            if (KIRO_DEBUG) {
+              console.log(
+                `[kiro] finishing on ${done ? "EOF or trailer timeout" : "stop signal"}, leftover=${state.queue.length}`,
+              );
+            }
+            finish(state, sink, contextWindow);
+            closed = true;
+            controller.close();
+            reader?.cancel().catch(() => {});
+          }
         }
-        finish(state, reader, controller, contextWindow);
+      } catch (error) {
+        reader?.cancel().catch(() => {});
+        // Erroring a stream discards its queue: deliver what came first, and
+        // fail on the next pull.
+        if (!emitted) throw error;
+        failure = { error };
       }
     },
 
     cancel(reason) {
-      state.closed = true;
+      closed = true;
       reader?.cancel(reason).catch(() => {});
     },
   });

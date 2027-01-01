@@ -15,27 +15,30 @@
  */
 
 import { createHash } from "node:crypto";
+import { ProviderError } from "../retry";
 import {
   QODER_CHAT_BASE_ALT,
   QODER_CLIENT_TYPE,
   QODER_IDE_VERSION,
   QODER_JOB_TOKEN_EXCHANGE_URL,
   QODER_MODEL_LIST_URL,
-  QODER_MODEL_MAP,
   QODER_USERINFO_URL,
 } from "./constants";
-import { buildCosyHeaders } from "./cosy";
+import { buildCosyHeaders, deriveMachineId } from "./cosy";
+import { qoderModels } from "./models";
 
 const FETCH_TIMEOUT_MS = 15_000;
 const CACHE_TTL_MS = 60 * 60 * 1000; // 1h, same as the Kiro catalog
+// Pause between catalog fetches that a failure or an unknown model asks for.
+const CATALOG_RECHECK_MS = 5 * 60 * 1000;
 
 const PAT_PREFIX = "pt-";
 const JOB_TOKEN_PREFIX = "jt-";
 
-// PAT → job-token cache: a job token is short-lived (24h), so we keep it per
-// PAT and re-exchange once it is within 5 minutes of expiry.
-const PAT_REFRESH_BUFFER_MS = 5 * 60 * 1000;
-const PAT_DEFAULT_TTL_MS = 24 * 60 * 60 * 1000;
+// A job token lives 24h at most. It is cached per API key and exchanged again
+// once it is within 5 minutes of expiry.
+const JOB_TOKEN_REFRESH_BUFFER_MS = 5 * 60 * 1000;
+const JOB_TOKEN_MAX_TTL_MS = 24 * 60 * 60 * 1000;
 
 export interface ResolvedQoderCredential {
   accessToken: string;
@@ -52,6 +55,8 @@ export interface QoderModelConfig {
 
 interface CatalogEntry {
   expiresAt: number;
+  /** Last fetch attempt, successful or not. */
+  checkedAt: number;
   models: Array<{
     id: string;
     name: string;
@@ -62,19 +67,12 @@ interface CatalogEntry {
     description: string;
   }>;
   rawConfigs: Map<string, QoderModelConfig>;
-  fetched: boolean;
 }
 
-interface PatEntry {
+interface JobTokenEntry {
   jobToken: string;
+  /** Empty until userinfo has answered. */
   userId: string;
-  machineId: string;
-  expiresAt: number;
-}
-
-interface JtEntry {
-  userId: string;
-  machineId: string;
   expiresAt: number;
 }
 
@@ -86,12 +84,9 @@ export function isQoderJobToken(token: string): boolean {
   return typeof token === "string" && token.startsWith(JOB_TOKEN_PREFIX);
 }
 
-/** @type {Map<string, PatEntry>} */
-const patJobCache = new Map<string, PatEntry>();
-/** @type {Map<string, JtEntry>} */
-const jtCache = new Map<string, JtEntry>();
+const jobTokenCache = new Map<string, JobTokenEntry>();
+const pendingCredentials = new Map<string, Promise<ResolvedQoderCredential>>();
 
-/** @type {Map<string, CatalogEntry>} */
 const catalogCache = new Map<string, CatalogEntry>();
 
 /**
@@ -144,8 +139,14 @@ async function exchangeJobToken(pat: string): Promise<{
   );
   if (!res.ok) {
     const text = await res.text().catch(() => "");
-    throw new Error(
-      `qoder PAT exchange failed: ${res.status} ${text.slice(0, 200)}`,
+    throw new ProviderError(
+      "Qoder",
+      res.status,
+      `PAT exchange failed: ${text.slice(0, 200)}`,
+      null,
+      0,
+      // The body holds nothing but the PAT, so any refusal is about the PAT.
+      res.status < 500 && res.status !== 429 ? "auth" : undefined,
     );
   }
   const data = (await res.json().catch(() => ({}))) as {
@@ -153,26 +154,44 @@ async function exchangeJobToken(pat: string): Promise<{
     expires_at?: string | number;
     expires_in?: number;
   };
-  if (!data.token) throw new Error("qoder PAT exchange returned no job token");
-
-  let expiresAt = Date.now() + PAT_DEFAULT_TTL_MS;
-  if (data.expires_at != null) {
-    const parsed = Date.parse(String(data.expires_at));
-    if (!Number.isNaN(parsed)) expiresAt = parsed;
-  } else if (typeof data.expires_in === "number" && data.expires_in > 0) {
-    // expires_in is seconds, not ms.
-    expiresAt = Date.now() + data.expires_in * 1000;
+  if (!data.token) {
+    throw new ProviderError(
+      "Qoder",
+      502,
+      "PAT exchange returned no job token",
+      null,
+      0,
+    );
   }
-  return { jobToken: data.token, expiresAt };
+
+  const maxExpiresAt = Date.now() + JOB_TOKEN_MAX_TTL_MS;
+  let expiresAt = Date.parse(String(data.expires_at));
+  if (Number.isNaN(expiresAt)) {
+    const ttl = Number(data.expires_in);
+    // Seconds or milliseconds: 1e7 seconds would be 115 days.
+    expiresAt =
+      ttl > 0 ? Date.now() + (ttl > 1e7 ? ttl : ttl * 1000) : maxExpiresAt;
+  }
+  return {
+    jobToken: data.token,
+    expiresAt: Math.min(expiresAt, maxExpiresAt),
+  };
 }
 
-/**
- * Resolve the Qoder userId for a job token (needed for COSY signing).
- * Returns "" on any failure — callers fall back to the stored userId.
- */
+/** Resolve the Qoder userId for a job token (needed for COSY signing). */
 async function fetchUserIdForJobToken(jobToken: string): Promise<string> {
+  const failure = (status: number, reason: string) =>
+    new ProviderError(
+      "Qoder",
+      status,
+      `could not resolve the user id: ${reason}`,
+      null,
+      0,
+    );
+
+  let res: Response;
   try {
-    const res = await fetchWithTimeout(
+    res = await fetchWithTimeout(
       QODER_USERINFO_URL,
       {
         method: "GET",
@@ -184,23 +203,64 @@ async function fetchUserIdForJobToken(jobToken: string): Promise<string> {
       },
       FETCH_TIMEOUT_MS,
     );
-    if (!res.ok) return "";
-    const data = (await res.json().catch(() => ({}))) as {
-      id?: string;
-      userId?: string;
-      user_id?: string;
-    };
-    return data.id || data.userId || data.user_id || "";
   } catch {
-    return "";
+    throw failure(502, "userinfo is unreachable");
   }
+  if (!res.ok) {
+    const rejected = res.status === 401 || res.status === 403;
+    throw failure(rejected ? 401 : 502, `userinfo answered ${res.status}`);
+  }
+  const data = (await res.json().catch(() => ({}))) as {
+    id?: string;
+    userId?: string;
+    user_id?: string;
+  };
+  const userId = data.id || data.userId || data.user_id;
+  if (!userId) throw failure(502, "userinfo has no id");
+  return userId;
+}
+
+async function loadCredential(
+  apiKey: string,
+): Promise<ResolvedQoderCredential> {
+  let entry = jobTokenCache.get(apiKey);
+  if (!entry || entry.expiresAt - Date.now() <= JOB_TOKEN_REFRESH_BUFFER_MS) {
+    const token = isQoderPat(apiKey)
+      ? await exchangeJobToken(apiKey)
+      : { jobToken: apiKey, expiresAt: Date.now() + JOB_TOKEN_MAX_TTL_MS };
+    entry = { ...token, userId: entry?.userId ?? "" };
+    jobTokenCache.set(apiKey, entry);
+  }
+
+  if (!entry.userId) {
+    try {
+      entry.userId = await fetchUserIdForJobToken(entry.jobToken);
+    } catch (err) {
+      if (err instanceof ProviderError && err.status === 401) {
+        invalidateQoderJobToken(apiKey);
+      }
+      throw err;
+    }
+  }
+  return {
+    accessToken: entry.jobToken,
+    userId: entry.userId,
+    machineId: deriveMachineId(entry.userId),
+  };
+}
+
+/** Forget the job token of an API key, e.g. after upstream rejected it. */
+export function invalidateQoderJobToken(apiKey: string): void {
+  jobTokenCache.delete(apiKey);
 }
 
 /**
- * Resolve a raw API key to COSY-signable credentials.
+ * Resolve a raw API key to COSY-signable credentials, or throw a
+ * `ProviderError` whose status says whether the key is bad (401) or Qoder is
+ * unavailable (5xx).
  *
- *   - pt-... (PAT): exchanged for a short-lived job token; userId + machineId
- *     cached alongside so every request from the same key reuses them.
+ *   - pt-... (PAT): exchanged for a short-lived job token, cached with the
+ *     userId so every request from the same key reuses them.
  *   - jt-... (job token): used directly; userId resolved via userinfo.
  *   - anything else: rejected with a clear message — kcgrouter has no Qoder
  *     OAuth flow, so only PATs are supported as connection keys.
@@ -209,73 +269,57 @@ export async function resolveQoderCredentials(
   apiKey: string,
 ): Promise<ResolvedQoderCredential> {
   const raw = String(apiKey || "");
-
-  if (isQoderPat(raw)) {
-    const cached = patJobCache.get(raw);
-    if (cached && cached.expiresAt - Date.now() > PAT_REFRESH_BUFFER_MS) {
-      return {
-        accessToken: cached.jobToken,
-        userId: cached.userId,
-        machineId: cached.machineId,
-      };
-    }
-    const { jobToken, expiresAt } = await exchangeJobToken(raw);
-    const userId = await fetchUserIdForJobToken(jobToken);
-    const entry: PatEntry = {
-      jobToken,
-      userId,
-      machineId: cached?.machineId || crypto.randomUUID(),
-      expiresAt,
-    };
-    patJobCache.set(raw, entry);
-    return { accessToken: jobToken, userId, machineId: entry.machineId };
+  if (!isQoderPat(raw) && !isQoderJobToken(raw)) {
+    throw new ProviderError(
+      "Qoder",
+      401,
+      "expected a Personal Access Token (pt-...) as the API key. " +
+        "Generate one at https://qoder.com/account/integrations",
+      null,
+      0,
+    );
   }
 
-  if (isQoderJobToken(raw)) {
-    const cached = jtCache.get(raw);
-    if (cached && cached.expiresAt > Date.now()) {
-      return {
-        accessToken: raw,
-        userId: cached.userId,
-        machineId: cached.machineId,
-      };
-    }
-    const userId = await fetchUserIdForJobToken(raw);
-    const entry: JtEntry = {
-      userId,
-      machineId: cached?.machineId || crypto.randomUUID(),
-      expiresAt: Date.now() + PAT_DEFAULT_TTL_MS,
-    };
-    jtCache.set(raw, entry);
-    return { accessToken: raw, userId, machineId: entry.machineId };
+  let pending = pendingCredentials.get(raw);
+  if (!pending) {
+    pending = loadCredential(raw).finally(() => pendingCredentials.delete(raw));
+    pendingCredentials.set(raw, pending);
   }
-
-  throw new Error(
-    "qoder: expected a Personal Access Token (pt-...) as the API key. " +
-      "Generate one at https://qoder.com/account/integrations",
-  );
+  return pending;
 }
 
 /**
- * Minimal static model_config used as a last-resort fallback when the live
- * catalog cannot be fetched (e.g. upstream temporarily unreachable). Only
- * covers the canonical keys in QODER_MODEL_MAP.
+ * Models that chat accepts although many account catalogs leave them out. The
+ * static block below is known to work for them (verified by 9router).
  */
+const UNLISTED_MODELS = new Set(["smodel", "cmodel"]);
+
+/** `model_config` block for a model the live catalog did not provide. */
 export function staticModelConfig(modelKey: string): QoderModelConfig | null {
-  if (!QODER_MODEL_MAP[modelKey]) return null;
-  return { key: modelKey, is_reasoning: false, max_output_tokens: 32_768 };
+  const model = qoderModels.find((m) => m.id === modelKey);
+  if (!model) return null;
+  return {
+    key: modelKey,
+    display_name: model.name,
+    model: "",
+    format: "openai",
+    source: "system",
+    url: "",
+    max_input_tokens: model.contextLength,
+    ...(UNLISTED_MODELS.has(modelKey)
+      ? { is_vl: true, is_reasoning: true }
+      : { is_reasoning: false, max_output_tokens: model.maxOutputTokens }),
+  };
 }
 
 /**
  * Fetch the live model list for a credential. Returns
  *   { models: [...], rawConfigs: Map<modelKey, modelConfigObject> }
- * or `null` on any error.
+ * or `null` when Qoder refuses. Rejects when it cannot be reached.
  */
 async function fetchQoderCatalogRaw(
   credential: ResolvedQoderCredential,
 ): Promise<Pick<CatalogEntry, "models" | "rawConfigs"> | null> {
-  if (!credential.userId || !credential.accessToken) return null;
-
   // Job-token traffic is rejected by api3 ("Login expired" 403) — the
   // official qodercli serves it from api2 instead.
   const modelListUrl = isQoderJobToken(credential.accessToken)
@@ -300,22 +344,24 @@ async function fetchQoderCatalogRaw(
   if (!response.ok) return null;
 
   const body = (await response.json().catch(() => null)) as {
-    chat?: unknown[];
+    chat?: unknown;
+    assistant?: unknown;
   } | null;
-  if (!body || !Array.isArray(body.chat)) return null;
+  // The official client reads the `assistant` list. Whether chat accepts its
+  // configs is unverified, so it only stands in for a missing `chat` list.
+  const entries = [body?.chat, body?.assistant].find((v) => Array.isArray(v));
+  if (!entries) return null;
 
   const models: CatalogEntry["models"] = [];
   const rawConfigs = new Map<string, QoderModelConfig>();
-  for (const entry of body.chat) {
+  for (const entry of entries) {
     if (!entry || typeof entry !== "object") continue;
     const rec = entry as Record<string, unknown>;
     const key = typeof rec.key === "string" ? rec.key : "";
     if (!key) continue;
 
-    // Always cache the config — chat needs model_config even for UI-hidden
-    // models (enable:false). Upstream still accepts chat for these keys.
+    // `enable: false` only hides a model in the Qoder IDE; chat accepts it.
     rawConfigs.set(key, rec as QoderModelConfig);
-    if (rec.enable === false) continue;
 
     const display =
       typeof rec.display_name === "string" ? rec.display_name : key;
@@ -331,6 +377,19 @@ async function fetchQoderCatalogRaw(
     });
   }
 
+  for (const model of qoderModels) {
+    if (!UNLISTED_MODELS.has(model.id) || rawConfigs.has(model.id)) continue;
+    models.push({
+      id: model.id,
+      name: model.name,
+      contextLength: model.contextLength ?? 0,
+      isVL: true,
+      isReasoning: true,
+      maxOutputTokens: model.maxOutputTokens ?? 0,
+      description: "",
+    });
+  }
+
   return { models, rawConfigs };
 }
 
@@ -339,6 +398,9 @@ async function fetchQoderCatalogRaw(
  * results for CACHE_TTL_MS so repeated chat requests don't re-fetch, and
  * deduplicates concurrent misses so parallel chat windows fan-out exactly
  * one upstream request per credential.
+ *
+ * When the fetch fails, an expired catalog is still returned, except with
+ * `forceRefresh`: that caller wants to know, so it gets `null`.
  */
 export async function resolveQoderModels(
   apiKey: string,
@@ -350,16 +412,13 @@ export async function resolveQoderModels(
   } catch {
     return null;
   }
-  if (!credential.accessToken || !credential.userId) return null;
 
-  // Key on the stable userId (falls back to the accessToken when the userId
-  // could not be resolved) so the 1h catalog cache survives job-token
+  // Key on the stable userId so the 1h catalog cache survives job-token
   // rotation instead of re-fetching after every 24h re-exchange.
-  const key = stableCacheKey(credential.userId || credential.accessToken);
-  const now = Date.now();
-  if (!options.forceRefresh) {
-    const cached = catalogCache.get(key);
-    if (cached && cached.expiresAt > now) return cached;
+  const key = stableCacheKey(credential.userId);
+  const cached = catalogCache.get(key);
+  if (!options.forceRefresh && cached && cached.expiresAt > Date.now()) {
+    return cached;
   }
 
   // Coalesce concurrent misses on the same credential into one upstream call.
@@ -367,13 +426,18 @@ export async function resolveQoderModels(
   if (existing && !options.forceRefresh) return existing;
 
   const fetchPromise = (async () => {
-    const fetched = await fetchQoderCatalogRaw(credential);
-    if (!fetched) return null;
+    const fetched = await fetchQoderCatalogRaw(credential).catch(() => null);
+    const now = Date.now();
+    if (!fetched) {
+      if (!cached) return null;
+      cached.checkedAt = now;
+      cached.expiresAt = Math.max(cached.expiresAt, now + CATALOG_RECHECK_MS);
+      return options.forceRefresh ? null : cached;
+    }
     const entry: CatalogEntry = {
-      expiresAt: Date.now() + CACHE_TTL_MS,
-      models: fetched.models,
-      rawConfigs: fetched.rawConfigs,
-      fetched: true,
+      ...fetched,
+      expiresAt: now + CACHE_TTL_MS,
+      checkedAt: now,
     };
     catalogCache.set(key, entry);
     return entry;
@@ -390,18 +454,42 @@ export async function resolveQoderModels(
 }
 
 /**
- * Get the cached model_config block for a given model key, fetching the
- * catalog first if needed. Returns null when the catalog can't be fetched
- * (so callers can fall back to the static config).
+ * The model_config block to send for a model. A guessed block can silently
+ * downgrade to another model, so the static ones are used only for models known
+ * to be missing from the list, or when there is no list at all.
  */
 export async function getQoderModelConfig(
   apiKey: string,
   modelKey: string,
-): Promise<QoderModelConfig | null> {
+): Promise<QoderModelConfig> {
   const catalog = await resolveQoderModels(apiKey);
-  if (!catalog) return null;
-  const config = catalog.rawConfigs.get(modelKey);
-  if (!config) return null;
-  // Defensive copy — chat code may mutate `key` to align with the alias path.
+  let config =
+    catalog?.rawConfigs.get(modelKey) ??
+    (!catalog || UNLISTED_MODELS.has(modelKey)
+      ? staticModelConfig(modelKey)
+      : null);
+
+  // The model may be newer than the cached list.
+  if (
+    !config &&
+    catalog &&
+    Date.now() - catalog.checkedAt > CATALOG_RECHECK_MS
+  ) {
+    const fresh = await resolveQoderModels(apiKey, { forceRefresh: true });
+    config = fresh?.rawConfigs.get(modelKey) ?? null;
+  }
+
+  if (!config) {
+    // The list differs per account, so 404 lets the router try the next one.
+    throw new ProviderError(
+      "Qoder",
+      catalog ? 404 : 502,
+      catalog
+        ? `model "${modelKey}" is not in this account's model list`
+        : `model "${modelKey}" is unknown and the model list is unavailable`,
+      null,
+      0,
+    );
+  }
   return { ...config, key: modelKey };
 }

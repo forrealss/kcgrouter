@@ -52,6 +52,7 @@ export const v1Routes: Record<string, RouteHandler> = {
         ponytailOverride: ponytail ?? undefined,
         stream: true,
         apiKeyId: context?.apiKeyId ?? null,
+        signal: req.signal,
       }).then((result) => toResponse(result));
 
       return withEarlyStreamKeepalive(handlerPromise, {
@@ -68,6 +69,7 @@ export const v1Routes: Record<string, RouteHandler> = {
       ponytailOverride: ponytail ?? undefined,
       stream: false,
       apiKeyId: context?.apiKeyId ?? null,
+      signal: req.signal,
     });
 
     return toResponse(result);
@@ -90,6 +92,7 @@ export const v1Routes: Record<string, RouteHandler> = {
         ponytailOverride: ponytail ?? undefined,
         stream: true,
         apiKeyId: context?.apiKeyId ?? null,
+        signal: req.signal,
       }).then((result) => toResponse(result));
 
       // Anthropic frames terminate with their own message_stop, so the
@@ -98,6 +101,7 @@ export const v1Routes: Record<string, RouteHandler> = {
         signal: req.signal,
         keepaliveFrame: ANTHROPIC_KEEPALIVE_FRAME,
         errorFrame: ANTHROPIC_ERROR_FRAME,
+        errorEvent: "error",
         doneFrame: null,
         headers: ANTHROPIC_SSE_HEADERS,
       });
@@ -112,6 +116,7 @@ export const v1Routes: Record<string, RouteHandler> = {
       ponytailOverride: ponytail ?? undefined,
       stream: false,
       apiKeyId: context?.apiKeyId ?? null,
+      signal: req.signal,
     });
 
     return toResponse(result);

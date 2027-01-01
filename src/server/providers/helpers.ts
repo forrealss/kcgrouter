@@ -1,6 +1,8 @@
+import { createHash, randomUUID } from "node:crypto";
 import { carryRetryMeta, fetchWithRetry, providerError } from "./retry";
 import type {
   AdapterRequestOptions,
+  CanonicalContentPart,
   CanonicalMessage,
   CanonicalRequest,
   CanonicalStreamChunk,
@@ -8,81 +10,170 @@ import type {
 
 // --- Message Building ---
 
+/** Stands in for reasoning the client did not send back. */
+const REASONING_PLACEHOLDER = "(prior reasoning summary unavailable)";
+
+export interface BuildOpenAIMessagesOptions {
+  /**
+   * Replay assistant reasoning as `reasoning_content`. "echo" sends it when the
+   * history has it; "require" also fills in a placeholder when it is missing.
+   * Omitted: reasoning is not sent.
+   */
+  reasoning?: "echo" | "require";
+}
+
+type Part<T extends CanonicalContentPart["type"]> = Extract<
+  CanonicalContentPart,
+  { type: T }
+>;
+
+function partsOf<T extends CanonicalContentPart["type"]>(
+  parts: CanonicalContentPart[],
+  type: T,
+): Part<T>[] {
+  return parts.filter((p): p is Part<T> => p.type === type);
+}
+
+/** Plain string for text, content-part array once an image is involved. */
+function openAIContent(
+  parts: CanonicalContentPart[],
+): string | unknown[] | undefined {
+  if (parts.some((p) => p.type === "image")) {
+    return parts.flatMap((p): unknown[] => {
+      if (p.type === "text") return [{ type: "text", text: p.text }];
+      if (p.type !== "image") return [];
+      return [{ type: "image_url", image_url: { url: p.image } }];
+    });
+  }
+  const texts = partsOf(parts, "text");
+  return texts.length > 0 ? texts.map((p) => p.text).join("\n") : undefined;
+}
+
 /**
  * Converts a canonical request's messages into OpenAI-wire format
  * (string/array content, tool_calls, tool_call_id). Shared by every adapter
  * that speaks the OpenAI chat wire format (openai, mimo, qoder, ...).
  */
-export function buildOpenAIMessages(req: CanonicalRequest): unknown[] {
-  return req.messages.map((m) => {
-    const msg: Record<string, unknown> = { role: m.role };
+export function buildOpenAIMessages(
+  req: CanonicalRequest,
+  opts: BuildOpenAIMessagesOptions = {},
+): unknown[] {
+  const out: unknown[] = [];
 
-    const textParts = m.content.filter((p) => p.type === "text");
-    const imageParts = m.content.filter((p) => p.type === "image");
-    const toolCalls = m.content.filter((p) => p.type === "tool_call");
-    const toolResults = m.content.filter((p) => p.type === "tool_result");
+  // Text and images that came with tool results go into a user message after
+  // the whole run of tool messages: OpenAI rejects anything placed between an
+  // assistant's tool_calls and their tool responses.
+  let afterTools: CanonicalContentPart[] = [];
+  const flushAfterTools = () => {
+    const content = openAIContent(afterTools);
+    if (content !== undefined) out.push({ role: "user", content });
+    afterTools = [];
+  };
 
-    // If there are images, use array format for content
-    if (imageParts.length > 0) {
-      const contentArray: unknown[] = [];
-
-      // Add text parts
-      for (const p of textParts) {
-        contentArray.push({
-          type: "text",
-          text: (p as { type: "text"; text: string }).text,
-        });
-      }
-
-      // Add image parts as image_url
-      for (const p of imageParts) {
-        const imageData = (p as { type: "image"; image: string }).image;
-        contentArray.push({
-          type: "image_url",
-          image_url: { url: imageData },
-        });
-      }
-
-      msg.content = contentArray;
-    } else if (textParts.length > 0) {
-      msg.content = textParts
-        .map((p) => (p as { type: "text"; text: string }).text)
-        .join("\n");
-    }
-
-    if (toolCalls.length > 0) {
-      msg.tool_calls = toolCalls.map((p) => {
-        const tc = p as {
-          type: "tool_call";
-          id: string;
-          name: string;
-          arguments: unknown;
-        };
-        return {
-          id: tc.id,
-          type: "function",
-          function: { name: tc.name, arguments: JSON.stringify(tc.arguments) },
-        };
-      });
-    }
-
+  for (const m of req.messages) {
+    const toolResults = partsOf(m.content, "tool_result");
     if (toolResults.length > 0) {
-      const tr = toolResults[0] as {
-        type: "tool_result";
-        toolCallId: string;
-        content: string;
-      };
-      msg.role = "tool";
-      msg.tool_call_id = tr.toolCallId;
-      msg.content = tr.content;
+      for (const tr of toolResults) {
+        out.push({
+          role: "tool",
+          tool_call_id: tr.toolCallId,
+          content: tr.content,
+        });
+      }
+      afterTools.push(...m.content);
+      continue;
+    }
+    flushAfterTools();
+
+    const msg: Record<string, unknown> = { role: m.role };
+    const content = openAIContent(m.content);
+    if (content !== undefined) msg.content = content;
+
+    const toolCalls = partsOf(m.content, "tool_call");
+    if (toolCalls.length > 0) {
+      msg.tool_calls = toolCalls.map((tc) => ({
+        id: tc.id,
+        type: "function",
+        function: {
+          name: tc.name,
+          arguments:
+            typeof tc.arguments === "string"
+              ? tc.arguments || "{}"
+              : JSON.stringify(tc.arguments ?? {}),
+        },
+      }));
     }
 
-    if (m.toolCallId && m.role !== "tool") {
-      msg.tool_call_id = m.toolCallId;
+    if (opts.reasoning && m.role === "assistant") {
+      const reasoning = partsOf(m.content, "reasoning")
+        .map((p) => p.text)
+        .filter((text) => text && text !== REASONING_PLACEHOLDER)
+        .join("\n");
+      if (reasoning) msg.reasoning_content = reasoning;
+      else if (opts.reasoning === "require") {
+        msg.reasoning_content = REASONING_PLACEHOLDER;
+      }
     }
 
-    return msg;
-  });
+    // Nothing left to send, e.g. a turn that was only thinking. A message
+    // without content is rejected.
+    if (Object.keys(msg).length === 1) continue;
+
+    if (m.toolCallId) msg.tool_call_id = m.toolCallId;
+    out.push(msg);
+  }
+
+  flushAfterTools();
+  return out;
+}
+
+/** Splits a base64 `data:` URL; null for remote URLs and other encodings. */
+export function parseDataUrl(
+  image: string,
+): { mediaType: string; data: string } | null {
+  const match = /^data:([^;,]+);base64,(.+)$/is.exec(image.trim());
+  if (!match?.[1] || !match[2]) return null;
+  const mediaType = match[1].toLowerCase();
+  return {
+    // Not a registered type, and Anthropic rejects it.
+    mediaType: mediaType === "image/jpg" ? "image/jpeg" : mediaType,
+    data: match[2],
+  };
+}
+
+// --- Conversation identity ---
+
+/**
+ * UUID that stays the same for every turn of one conversation, for upstreams
+ * that key their prompt cache on a session id. Seeded from the local account
+ * id, the leading system text and the first real user message; never from the
+ * API key. Two chats with an identical opening share an id. Random when the
+ * conversation has no user text or image yet.
+ */
+export function conversationId(req: CanonicalRequest, accountId = ""): string {
+  const isOpening = (m: CanonicalMessage) =>
+    m.role === "user" &&
+    m.content.some((p) => p.type === "image" || (p.type === "text" && p.text));
+  const first = req.messages.findIndex(isOpening);
+  if (first === -1) return randomUUID();
+
+  const seed = [
+    accountId,
+    ...req.messages
+      .slice(0, first)
+      .filter((m) => m.role === "system")
+      .flatMap((m) => partsOf(m.content, "text").map((p) => p.text))
+      // Claude Code puts a per-request checksum in this system block.
+      .filter((text) => !text.startsWith("x-anthropic-billing-header:")),
+    JSON.stringify(req.messages[first]?.content),
+  ].join("\0");
+
+  const bytes = createHash("sha256").update(seed).digest().subarray(0, 16);
+  bytes[6] = ((bytes[6] ?? 0) & 0x0f) | 0x40;
+  bytes[8] = ((bytes[8] ?? 0) & 0x3f) | 0x80;
+  return bytes
+    .toString("hex")
+    .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, "$1-$2-$3-$4-$5");
 }
 
 // --- System Message ---
@@ -143,7 +234,8 @@ export function parseToolArguments(args: unknown): unknown {
 /**
  * Sends a POST request to a provider API, throwing on non-2xx responses.
  * Returns the parsed JSON response. `opts.retry` forwards the provider's
- * retry policy (if any) into fetchWithRetry.
+ * retry policy (if any) into fetchWithRetry; pass
+ * `timeoutMs: LONG_REQUEST_TIMEOUT_MS` for non-streaming completions.
  */
 export async function fetchJson(
   url: string,
@@ -154,8 +246,12 @@ export async function fetchJson(
 ): Promise<unknown> {
   const res = await fetchWithRetry(
     url,
-    { method: "POST", headers, body: JSON.stringify(body) },
-    { providerName, retry: opts?.retry },
+    {
+      method: "POST",
+      headers: { ...headers, ...opts?.headers },
+      body: JSON.stringify(body),
+    },
+    { providerName, retry: opts?.retry, timeoutMs: opts?.timeoutMs },
   );
 
   if (!res.ok) {
@@ -174,18 +270,27 @@ export async function fetchJson(
 
 // --- SSE Stream Reader ---
 
+export interface ChunkSink {
+  enqueue(chunk: CanonicalStreamChunk): void;
+}
+
 type SSEParseCallback = (
   parsed: Record<string, unknown>,
-  controller: ReadableStreamDefaultController<CanonicalStreamChunk>,
+  controller: ChunkSink,
 ) => void;
 
 /**
  * Creates a ReadableStream that reads SSE events from a Response body.
  * Handles the common pattern of: read chunks -> decode -> split on newlines
- * -> filter "data: " lines -> JSON.parse -> delegate to provider-specific parser.
+ * -> filter "data:" lines -> JSON.parse -> delegate to provider-specific parser.
  *
  * Guarantees the stream closes properly even if the upstream connection drops
- * mid-event or the final chunk lacks a trailing newline.
+ * mid-event or the final chunk lacks a trailing newline, and ends at `[DONE]`
+ * without waiting for the upstream to close the socket.
+ *
+ * Malformed JSON is skipped, but an error thrown by `parseChunk` fails the
+ * stream (after the chunks before it were delivered), so throw from there to
+ * report an in-band upstream error.
  */
 export function createSSEStream(
   res: Response,
@@ -194,73 +299,77 @@ export function createSSEStream(
   const reader = res.body?.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
+  let finished = false;
+  let failure: { error: unknown } | null = null;
 
   return new ReadableStream<CanonicalStreamChunk>({
     async pull(controller) {
-      if (!reader) {
-        controller.close();
-        return;
-      }
+      let emitted = false;
+      const sink: ChunkSink = {
+        enqueue(chunk) {
+          emitted = true;
+          controller.enqueue(chunk);
+        },
+      };
 
-      const { done, value } = await reader.read();
+      // The runtime does not call pull() again after a pull that enqueued
+      // nothing, so keep reading until there is output or the stream ends.
+      while (reader && !finished && !failure && !emitted) {
+        const { done, value } = await reader.read();
+        if (value) buffer += decoder.decode(value, { stream: true });
 
-      if (value) {
-        buffer += decoder.decode(value, { stream: true });
-      }
+        // Keep the (potentially incomplete) tail, except at EOF: the last
+        // event may lack a trailing newline.
+        const end = done ? buffer.length : buffer.lastIndexOf("\n") + 1;
+        const complete = buffer.slice(0, end);
+        buffer = buffer.slice(end);
 
-      if (done) {
-        // Flush remaining buffer — the last event may lack a trailing newline
-        if (buffer.length > 0) {
-          processLines(buffer, parseChunk, controller);
-          buffer = "";
+        try {
+          finished = processLines(complete, parseChunk, sink) || done;
+        } catch (error) {
+          failure = { error };
         }
-        controller.close();
-        return;
+        if (failure || (finished && !done)) reader.cancel().catch(() => {});
       }
 
-      // Process complete lines, keep the (potentially incomplete) tail
-      const nlIndex = buffer.lastIndexOf("\n");
-      if (nlIndex === -1) return; // no complete line yet
+      // Erroring a stream discards its queue: deliver what came first, and
+      // fail on the next pull.
+      if (failure && !emitted) throw failure.error;
+      if (!failure && (finished || !reader)) controller.close();
+    },
 
-      const complete = buffer.slice(0, nlIndex + 1);
-      buffer = buffer.slice(nlIndex + 1);
-
-      processLines(complete, parseChunk, controller);
+    cancel(reason) {
+      return reader?.cancel(reason);
     },
   });
 }
 
+/** Returns true once the `[DONE]` sentinel was seen. */
 function processLines(
   text: string,
   parseChunk: SSEParseCallback,
-  controller: ReadableStreamDefaultController<CanonicalStreamChunk>,
-): void {
-  const lines = text.split("\n");
-  for (const line of lines) {
+  sink: ChunkSink,
+): boolean {
+  for (const line of text.split("\n")) {
     const trimmed = line.trim();
-    if (!trimmed) continue;
+    // Some providers send bare JSON lines without the "data:" prefix.
+    const data = trimmed.startsWith("data:")
+      ? trimmed.slice(5).trim()
+      : trimmed.startsWith("{")
+        ? trimmed
+        : "";
+    if (!data) continue;
+    if (data === "[DONE]") return true;
 
-    // Standard SSE: "data: {...}"
-    if (trimmed.startsWith("data: ")) {
-      const data = trimmed.slice(6);
-      if (data === "[DONE]") continue;
-      try {
-        const parsed = JSON.parse(data) as Record<string, unknown>;
-        parseChunk(parsed, controller);
-      } catch {
-        // skip malformed chunks
-      }
-      continue;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      continue; // skip malformed chunks
     }
-
-    // Some providers send bare JSON lines without "data: " prefix
-    if (trimmed.startsWith("{")) {
-      try {
-        const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-        parseChunk(parsed, controller);
-      } catch {
-        // skip malformed chunks
-      }
+    if (parsed && typeof parsed === "object") {
+      parseChunk(parsed as Record<string, unknown>, sink);
     }
   }
+  return false;
 }

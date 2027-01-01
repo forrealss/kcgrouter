@@ -1,6 +1,6 @@
 {
   "name": "kcgrouter",
-  "version": "0.16.0",
+  "version": "0.16.1",
   "description": "Lightweight AI proxy gateway — route chat completions to upstream providers",
   "license": "MIT",
   "repository": {
@@ -58,35 +58,35 @@
     "prepublishOnly": "bun run build"
   },
   "dependencies": {
-    "@clack/prompts": "^1.7.0",
-    "@radix-ui/react-label": "^2.1.7",
-    "@radix-ui/react-select": "^2.2.6",
-    "@radix-ui/react-slot": "^1.2.3",
-    "@simplewebauthn/browser": "14.0.0",
-    "@simplewebauthn/server": "14.0.3",
+    "@clack/prompts": "^1.9.1",
+    "@radix-ui/react-label": "^2.1.23",
+    "@radix-ui/react-select": "^2.5.3",
+    "@radix-ui/react-slot": "^1.5.6",
+    "@simplewebauthn/browser": "14.2.0",
+    "@simplewebauthn/server": "14.2.1",
     "bun-plugin-tailwind": "^0.1.2",
     "class-variance-authority": "^0.7.1",
     "clsx": "^2.1.1",
     "date-fns": "^4.4.0",
     "jsonc-parser": "^3.3.1",
-    "lucide-react": "^1",
-    "radix-ui": "^1.6.7",
-    "react": "^19",
-    "react-day-picker": "^10.0.1",
-    "react-dom": "^19",
-    "recharts": "3.8.0",
-    "sonner": "^2.0.7",
+    "lucide-react": "^1.96.0",
+    "radix-ui": "^1.10.1",
+    "react": "^19.3.1",
+    "react-day-picker": "^10.0.3",
+    "react-dom": "^19.3.1",
+    "recharts": "3.11.3",
+    "sonner": "^2.0.8",
     "systray2": "^2.1.4",
-    "tailwind-merge": "^3.3.1",
-    "tailwindcss": "^4.1.11",
-    "tw-animate-css": "^1.4.0"
+    "tailwind-merge": "^3.7.3",
+    "tailwindcss": "^4.3.5",
+    "tw-animate-css": "^1.5.0"
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.5.7",
+    "@biomejs/biome": "^2.6.12",
     "@resvg/resvg-js": "^2.6.2",
     "@types/bun": "latest",
-    "@types/react": "^19",
-    "@types/react-dom": "^19",
-    "fast-check": "^4.9.0"
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "fast-check": "^5.0.1"
   }
 }

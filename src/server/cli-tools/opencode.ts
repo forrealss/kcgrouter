@@ -1,25 +1,98 @@
 /**
- * OpenCode CLI tool — config at ~/.config/opencode/opencode.json
+ * OpenCode CLI tool — global config in ~/.config/opencode/
  *
  * Merge strategy: upsert `provider.kcgrouter` into existing config,
- * preserve all other providers and settings.
+ * preserve all other providers and settings, comments included.
  */
 
+import { existsSync } from "node:fs";
+import { isAbsolute, join } from "node:path";
+import { resolveModelLimits } from "./model-limits";
 import {
   type CLIToolDefinition,
   commandExists,
   homedirPath,
+  isJsoncObject,
   readJsonc,
   readJsoncRaw,
   type ToolApplyArgs,
   type ToolStatus,
-  writeJson,
+  writeJsonc,
 } from "./registry";
 
 const PROVIDER_KEY = "kcgrouter";
 
+/** OpenCode's built-in subagent. */
+const SUBAGENT = "explore";
+/** What earlier versions wrote, an agent OpenCode does not have. */
+const LEGACY_SUBAGENT = "explorer";
+
+function getConfigDir(): string {
+  // Relative values would resolve against the server's cwd, not OpenCode's.
+  const { OPENCODE_CONFIG_DIR = "", XDG_CONFIG_HOME = "" } = process.env;
+  if (isAbsolute(OPENCODE_CONFIG_DIR)) return OPENCODE_CONFIG_DIR;
+  return isAbsolute(XDG_CONFIG_HOME)
+    ? join(XDG_CONFIG_HOME, "opencode")
+    : homedirPath(".config", "opencode");
+}
+
+/** OpenCode merges opencode.jsonc over opencode.json, so an existing one wins. */
 function getConfigPath(): string {
-  return homedirPath(".config", "opencode", "opencode.json");
+  const jsoncPath = join(getConfigDir(), "opencode.jsonc");
+  return existsSync(jsoncPath) ? jsoncPath : getJsonPath();
+}
+
+function getJsonPath(): string {
+  return join(getConfigDir(), "opencode.json");
+}
+
+/**
+ * The config holding our provider. Earlier versions wrote opencode.json even
+ * when an opencode.jsonc existed, so look there too.
+ */
+function readConfig(): Record<string, unknown> {
+  const config = readJsonc(getConfigPath());
+  if (getProvider(config)) return config;
+  const json = readJsonc(getJsonPath());
+  return getProvider(json) ? json : config;
+}
+
+interface OpenCodeProvider {
+  npm?: string;
+  options?: { baseURL?: string; apiKey?: string };
+  models?: Record<string, Record<string, unknown>>;
+}
+
+function getProvider(
+  config: Record<string, unknown>,
+): OpenCodeProvider | undefined {
+  const providers = config.provider as
+    | Record<string, OpenCodeProvider>
+    | undefined;
+  return providers?.[PROVIDER_KEY];
+}
+
+type AgentMap = Record<string, Record<string, unknown> | undefined>;
+
+/** The agent's routed model without our provider key, or null if not ours. */
+function getAgentModel(
+  config: Record<string, unknown>,
+  name: string,
+): string | null {
+  const model = (config.agent as AgentMap | undefined)?.[name]?.model;
+  return typeof model === "string" && model.startsWith(`${PROVIDER_KEY}/`)
+    ? model.slice(PROVIDER_KEY.length + 1)
+    : null;
+}
+
+/** Drop an agent's model if it is ours, and whatever that leaves empty. */
+function clearAgentModel(config: Record<string, unknown>, name: string): void {
+  if (getAgentModel(config, name) === null) return;
+  const agents = config.agent as AgentMap;
+  const agent = agents[name];
+  delete agent?.model;
+  if (agent && Object.keys(agent).length === 0) delete agents[name];
+  if (Object.keys(agents).length === 0) delete config.agent;
 }
 
 function isInstalled(): boolean {
@@ -27,25 +100,9 @@ function isInstalled(): boolean {
 }
 
 function read(): ToolStatus {
-  const config = readJsonc(getConfigPath());
-  const providers = (config.provider ?? {}) as Record<string, unknown>;
-  const provider = providers[PROVIDER_KEY] as
-    | {
-        options?: { baseURL?: string; apiKey?: string };
-        models?: Record<string, unknown>;
-      }
-    | undefined;
-
+  const config = readConfig();
+  const provider = getProvider(config);
   const models = provider?.models ? Object.keys(provider.models) : [];
-
-  // Subagent model is stored as "kcgrouter/prefix/modelId" under agent.explorer.
-  const agent = config.agent as Record<string, unknown> | undefined;
-  const explorer = agent?.explorer as Record<string, unknown> | undefined;
-  const subagentModel =
-    typeof explorer?.model === "string" &&
-    explorer.model.startsWith(`${PROVIDER_KEY}/`)
-      ? explorer.model.replace(`${PROVIDER_KEY}/`, "")
-      : null;
 
   return {
     installed: isInstalled(),
@@ -59,7 +116,9 @@ function read(): ToolStatus {
         config.model.startsWith(`${PROVIDER_KEY}/`)
           ? config.model.replace(`${PROVIDER_KEY}/`, "")
           : null,
-      subagentModel,
+      subagentModel:
+        getAgentModel(config, SUBAGENT) ??
+        getAgentModel(config, LEGACY_SUBAGENT),
     },
   };
 }
@@ -69,32 +128,41 @@ function apply(args: ToolApplyArgs): void {
   const raw = readJsoncRaw(configPath);
   const config = readJsonc(configPath);
 
-  // Guard: if the file has content but parsed to empty, it's likely broken
-  // JSONC (e.g. double commas). Don't write — we'd destroy other providers.
-  if (raw && raw.trim().length > 2 && Object.keys(config).length === 0) {
+  // Guard: don't write over broken JSONC (e.g. double commas), we'd destroy
+  // other providers.
+  if (raw?.trim() && !isJsoncObject(raw)) {
     throw new Error(
       "Gagal parse config opencode (syntax error?). Perbaiki file dulu: " +
         configPath,
     );
   }
 
-  // Build models object — key is the full "prefix/modelId" string
-  const modelsObj: Record<string, unknown> = {};
-  for (const m of args.models ?? []) {
-    modelsObj[m] = {
-      name: m,
-      modalities: { input: ["text", "image"], output: ["text"] },
-    };
-  }
-
   // Merge kcgrouter into provider — preserve all other providers
   const providers = (config.provider ?? {}) as Record<string, unknown>;
-  const existing = (providers[PROVIDER_KEY] ?? {}) as Record<string, unknown>;
-  const existingOptions = (existing.options ?? {}) as Record<string, unknown>;
+  const existing = getProvider(readConfig()) ?? {};
+
+  // Key is the full "prefix/modelId" string. Hand-set fields are kept.
+  const modelsObj: Record<string, unknown> = {};
+  for (const m of args.models ?? []) {
+    const entry: Record<string, unknown> = {
+      name: m,
+      modalities: { input: ["text", "image"], output: ["text"] },
+      ...existing.models?.[m],
+    };
+    const limits = resolveModelLimits(m);
+    if (limits?.contextWindow && limits.maxTokens) {
+      entry.limit = {
+        ...(entry.limit as Record<string, unknown> | undefined),
+        context: limits.contextWindow,
+        output: limits.maxTokens,
+      };
+    }
+    modelsObj[m] = entry;
+  }
 
   // apiKey: only touch when explicitly sent — empty string clears the saved key.
   const nextOptions: Record<string, unknown> = {
-    ...existingOptions,
+    ...existing.options,
     baseURL: args.baseUrl,
   };
   if (args.apiKey !== undefined) {
@@ -121,33 +189,33 @@ function apply(args: ToolApplyArgs): void {
 
   // Subagent model: only touch when explicitly sent — empty string clears it.
   if (args.subagentModel !== undefined) {
-    const agent = (config.agent ?? {}) as Record<string, unknown>;
-    const existingAgent = agent.explorer as Record<string, unknown> | undefined;
+    clearAgentModel(config, LEGACY_SUBAGENT);
     if (args.subagentModel) {
-      agent.explorer = {
-        ...existingAgent,
+      const agents = (config.agent ?? {}) as AgentMap;
+      agents[SUBAGENT] = {
+        ...agents[SUBAGENT],
         model: `${PROVIDER_KEY}/${args.subagentModel}`,
       };
-    } else if (existingAgent) {
-      delete existingAgent.model;
-      if (Object.keys(existingAgent).length === 0) delete agent.explorer;
+      config.agent = agents;
+    } else {
+      clearAgentModel(config, SUBAGENT);
     }
-    config.agent = agent;
   }
 
-  writeJson(configPath, config);
+  writeJsonc(configPath, config);
+
+  // OpenCode merges both files, so deselected models would live on in the
+  // copy an earlier version left in opencode.json.
+  if (configPath !== getJsonPath()) removeFrom(getJsonPath());
 }
 
-function remove(): void {
-  const config = readJsonc(getConfigPath());
-  const providers = (config.provider ?? {}) as Record<string, unknown>;
+function removeFrom(configPath: string): void {
+  const config = readJsonc(configPath);
+  if (!getProvider(config)) return;
 
+  const providers = config.provider as Record<string, unknown>;
   delete providers[PROVIDER_KEY];
-  if (Object.keys(providers).length === 0) {
-    delete config.provider;
-  } else {
-    config.provider = providers;
-  }
+  if (Object.keys(providers).length === 0) delete config.provider;
 
   if (
     typeof config.model === "string" &&
@@ -156,21 +224,16 @@ function remove(): void {
     delete config.model;
   }
 
-  const agent = config.agent as Record<string, unknown> | undefined;
-  if (agent?.explorer) {
-    const explorer = agent.explorer as Record<string, unknown>;
-    if (
-      typeof explorer.model === "string" &&
-      explorer.model.startsWith(`${PROVIDER_KEY}/`)
-    ) {
-      delete explorer.model;
-    }
-  }
+  clearAgentModel(config, SUBAGENT);
+  clearAgentModel(config, LEGACY_SUBAGENT);
 
-  writeJson(getConfigPath(), config);
+  writeJsonc(configPath, config);
 }
 
-import { existsSync } from "node:fs";
+function remove(): void {
+  removeFrom(getConfigPath());
+  removeFrom(getJsonPath());
+}
 
 export const opencodeTool: CLIToolDefinition = {
   id: "opencode",

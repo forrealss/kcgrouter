@@ -4,7 +4,24 @@ Catatan teknis adapter Kiro: aturan protokol yang ditemukan lewat reverse-engine
 bug yang sudah diperbaiki, dan yang masih terbuka.
 
 Kode: `src/server/providers/kiro/`
-Endpoint: `POST https://codewhisperer.us-east-1.amazonaws.com/generateAssistantResponse`
+Endpoint: `POST https://q.us-east-1.amazonaws.com/generateAssistantResponse`
+
+## Endpoint dan identitas klien
+
+- **Host**: API key hanya diterima di host regional Amazon Q (`q.<region>.amazonaws.com`).
+  `codewhisperer.us-east-1` menjawab 400 untuk payload yang sama, dan penerusnya,
+  `runtime.<region>.kiro.dev`, menolak `tokentype: API_KEY`. Kiro mendokumentasikan `q.*`
+  sebagai legacy yang akan dihentikan, jadi host ini perlu dicek ulang nanti.
+- **Region EU**: key dari `eu-central-1` butuh provider sendiri. UI belum bisa membuatnya,
+  jadi lewat API (butuh sesi login):
+  `POST /api/providers` dengan
+  `{"name":"Kiro EU","transport":"kiro","baseUrl":"https://q.eu-central-1.amazonaws.com","prefix":"kiro-eu"}`.
+- **Versi klien**: Kiro menolak versi IDE lama ("This version of Kiro is no longer
+  supported") dan hanya membaca `User-Agent`. Semua request memakai `kiroIdentityHeaders()`
+  di `identity.ts`. Kalau batas versinya naik, ubah `KIRO_IDE_VERSION` di sana.
+
+Endpoint, identitas, dan perubahan Desember 2026 lainnya diambil dari dokumentasi Kiro serta
+kode 9router dan OmniRoute. Test-nya memakai respons tiruan; belum dicoba dengan key asli.
 
 ## Ringkasan
 
@@ -18,8 +35,7 @@ Protokolnya tidak terdokumentasi publik. Semua aturan di bawah diverifikasi terh
 Kiro live (Agustus 2026) dan/atau diturunkan dari implementasi OmniRoute
 (`open-sse/translator/request/openai-to-kiro.ts`, `open-sse/executors/kiro.ts`).
 
-Semua klaim di dokumen ini punya test yang mereproduksinya. Kalau mengubah adapter,
-jalankan dulu:
+Kalau mengubah adapter, jalankan dulu:
 
 ```bash
 bun test src/server/providers/kiro/
@@ -27,7 +43,7 @@ bun test src/server/providers/kiro/
 
 ## Aturan struktural payload
 
-Tujuh aturan ini wajib. Melanggar salah satunya menghasilkan
+Aturan ini wajib. Melanggar salah satunya menghasilkan
 `400 {"message":"Improperly formed request.","reason":"REQUEST_BODY..."}` — atau lebih
 buruk, **hang tanpa error**, karena Kiro menolak request tanpa mengirim frame terminasi.
 
@@ -54,11 +70,15 @@ content: [{ text: "total 196" }]     // benar
 content: [{ text: "" }]              // ditolak — string kosong tidak boleh
 ```
 
-String kosong didegradasi ke `"(no output)"` (`serializeToolResultContent`).
+String kosong didegradasi ke `"(no output)"`. `status` berisi `"error"` untuk hasil yang
+gagal (`is_error` dari klien Anthropic), selain itu `"success"`.
+
+Isi tool result hanya dikirim di `toolResults`. `content` turn-nya dibiarkan `""`; kalau
+disalin ke sana juga, output tool dibayar dua kali.
 
 ### 3. Skema tool harus disanitasi
 
-Kiro menolak 17 keyword JSON Schema (`SCHEMA_STRIP_KEYS`, adapter.ts:66):
+Kiro menolak 17 keyword JSON Schema (`SCHEMA_STRIP_KEYS`, `types.ts`):
 
 `additionalProperties`, `anyOf`, `oneOf`, `allOf`, `not`, `$schema`, `$id`, `$ref`,
 `$defs`, `definitions`, `if`, `then`, `else`, `unevaluatedProperties`,
@@ -66,8 +86,15 @@ Kiro menolak 17 keyword JSON Schema (`SCHEMA_STRIP_KEYS`, adapter.ts:66):
 
 Juga:
 - `required: []` (array kosong) ditolak → dihapus
-- `required` wajib ada di skema top-level → ditambahkan bila absen
-- Nama tool > 64 karakter ditolak → dipotong 56 char + hash SHA-256 7 char (deterministik)
+- `required` wajib ada di skema top-level → ditambahkan bila absen, dan hanya memuat
+  parameter yang memang dideklarasikan
+- Nama di dalam `properties` adalah nama parameter, bukan keyword → parameter bernama
+  `not` atau `if` tidak ikut terhapus
+- `allOf`/`oneOf`/`anyOf` di root digabung menjadi satu skema objek, supaya parameternya
+  tidak hilang
+- Deskripsi tool dipotong di 10.000 karakter
+- Nama tool > 64 karakter ditolak → dipotong 56 char + hash SHA-256 7 char (deterministik).
+  Nama yang sama dipakai di spec dan history, lalu dikembalikan ke nama asli di respons
 
 Penting untuk klien seperti opencode yang skemanya lazim di-generate dengan
 `additionalProperties: false`.
@@ -79,23 +106,51 @@ sintetis `"(empty)"`.
 
 ### 5. Peran wajib beralternasi
 
-Dua `userInputMessage` berurutan tidak boleh. Disisipkan
-`assistantResponseMessage: { content: "(empty)" }` di antaranya.
+Dua turn berurutan dengan peran yang sama digabung: teks disambung dengan baris kosong,
+`toolResults`, `images`, dan `toolUses` disatukan. Turn yang kosong diisi `"(empty)"`.
 
-### 6. `toolResults` wajib didahului assistant turn dengan `toolUses`
+### 6. Setiap `toolUses` berpasangan dengan `toolResults` di user turn berikutnya
 
-Orphan (misal history terpotong) ditolak. Alih-alih dibuang, di-inline sebagai teks:
+Pasangan dicocokkan per id. Yang tidak punya pasangan (misal history terpotong) ditolak
+Kiro, jadi diubah menjadi teks:
 
 ```
 [Tool Result (toolUseId)]
 <isi>
+
+[Tool call: nama({...argumen})]
 ```
+
+Argumen tool yang bukan objek JSON dikirim sebagai `{}`.
 
 ### 7. Tools disintesis dari history bila caller tidak mengirimnya
 
 Kalau history mereferensi `toolUses` tapi request tidak membawa `tools`, Kiro menolak.
 Spesifikasi minimal dibuat dari nama tool yang ada di history supaya konteks tool-call
 tidak hilang di turn lanjutan.
+
+## Gambar
+
+Hanya model Claude dan `kimi-k3` yang menerima gambar, dan hanya dalam bentuk base64
+inline. Gambar lain diganti catatan `[N image(s) omitted: ...]` di teks turn-nya, supaya
+model tahu ada yang hilang. `gpt-5.6-*` dan `auto` belum diaktifkan karena belum ada bukti
+bahwa Kiro menerimanya.
+
+## Batas output dan reasoning effort
+
+`maxTokens` default 32.000 dan dibatasi 64.000.
+
+Effort dari klien dikirim lewat `additionalModelRequestFields`, sesuai keluarga model:
+
+| Model | Field |
+|---|---|
+| Claude Opus/Sonnet 4.6 ke atas | `output_config.effort` + `thinking: {type: "adaptive", display: "summarized"}` |
+| `gpt-5.6-*`, `amazon-ergo` | `reasoning.effort` |
+| Lainnya | tidak dikirim |
+
+`minimal` menjadi `low`, dan `xhigh` menjadi `high` di versi 4.6. `none` hanya berlaku untuk
+GPT-5.6. `temperature` dibuang setiap kali field ini dikirim, karena modelnya menolak
+kombinasi itu.
 
 ## Terminasi stream
 
@@ -116,8 +171,8 @@ yang dipakai.
 
 Detail penting: terminasi di `metadataEvent` **tidak langsung** menutup stream.
 Trailer biasanya datang dalam satu read, jadi `drainQueue` menghabiskan seluruh chunk
-dulu — kalau tidak, `meteringEvent` yang menyusul di chunk yang sama terbuang beserta
-token count-nya.
+dulu. Kalau sesudah itu belum ada data usage, stream menunggu paling lama 500 ms
+(`TRAILER_WAIT_MS`) untuk `contextUsageEvent` yang datang di read berikutnya.
 
 Sinyal terminasi yang dikenali, semuanya di `handleFrame`:
 
@@ -126,8 +181,26 @@ Sinyal terminasi yang dikenali, semuanya di `handleFrame`:
 - `payload.messageStopEvent` (bentuk bersarang)
 - `meteringEvent`
 - `metadataEvent` (andalan utama)
-- Frame exception via header `:message-type: exception` / `:exception-type` → dilempar sebagai error
 - EOF (`done=true`) sebagai fallback
+
+`stopReason` di `metadataEvent`/`messageStopEvent` menentukan alasan selesai: `MAX_TOKENS`
+dan `MODEL_CONTEXT_WINDOW_EXCEEDED` → `length`, `CONTENT_FILTERED` dan
+`GUARDRAIL_INTERVENED` → `content_filter`, `MALFORMED*` → error 502. Selain itu `tool_call`
+atau `stop`, tergantung ada tidaknya tool call.
+
+## Error di tengah stream
+
+Kiro bisa menjawab 200 lalu mengirim kegagalan sebagai frame. Semuanya dilempar sebagai
+`ProviderError`, sehingga router bisa pindah akun selama belum ada output:
+
+| Kejadian | Status |
+|---|---|
+| Frame `exception` (`:exception-type`) atau `error` (`:error-code`): `Throttl*` | 429 |
+| idem: `Validation*` | 400 |
+| idem: `ServiceUnavailable*` | 503 |
+| idem: lainnya | 502 |
+| Panjang frame tidak masuk akal (< 16 byte atau > 16 MiB) | 502 |
+| EOF tanpa output dan tanpa sinyal selesai | 502 |
 
 ## Tool calling
 
@@ -148,7 +221,8 @@ Kalau bentuk object diteruskan tiap frame, hasilnya prefiks JSON yang saling tum
 Flush bersifat idempotent (`emittedToolArgs`) supaya frame `stop: true` yang disusul
 `messageStopEvent` tidak mengirim argumen dua kali.
 
-Satu frame juga bisa membawa **array** tool use, bukan hanya satu objek.
+Satu frame juga bisa membawa **array** tool use, bukan hanya satu objek. Tool use tanpa
+`toolUseId` diberi id buatan yang unik.
 
 ## Frame event yang ditangani
 
@@ -161,7 +235,7 @@ Satu frame juga bisa membawa **array** tool use, bukan hanya satu objek.
 | `metricsEvent` | **token usage asli** (`inputTokens`/`outputTokens`, bisa bersarang di `payload.metricsEvent`) |
 | `usageEvent` | token usage asli (alternatif) |
 | `meteringEvent` | **credits** (`usage` + `unit`) + terminal — BUKAN token |
-| `metadataEvent` | terminal |
+| `metadataEvent` | terminal, `stopReason`, dan kadang token usage asli di `usage` |
 | `contextUsageEvent` | `contextUsagePercentage` (dipakai fallback estimasi usage) |
 | `followupPromptEvent` | dikonsumsi, tanpa aksi |
 
@@ -173,17 +247,17 @@ thinking bocor sebagai konten biasa ke pengguna.
 Kiro **tidak mengirim token count secara konsisten**. Yang terverifikasi dari
 OmniRouter/9router (`open-sse/executors/kiro.js`) dan log live:
 
-- **`metricsEvent`/`usageEvent`** — satu-satunya frame yang membawa token asli
-  (`inputTokens`/`outputTokens`, camelCase). Jarang muncul di log live.
+- **`metricsEvent`/`usageEvent`/`metadataEvent.usage`** — frame yang bisa membawa token
+  asli (`inputTokens`/`outputTokens`, camelCase). Jarang muncul di log live.
 - **`meteringEvent`** — membawa **credits** (`usage` + `unit`), bukan token.
   Membacanya sebagai `inputTokens`/`outputTokens` (asumsi lama) menghasilkan
   usage 0 permanen. Credits hanya dicatat di log `KIRO_DEBUG`.
 - **Fallback estimasi** — saat tidak ada token asli (sering terjadi), usage
-  diestimasi ala OmniRouter: input dari `contextUsagePercentage` × context
-  window model, output dari panjang karakter yang dikirim ÷ 4.
+  diestimasi ala OmniRouter: output dari panjang karakter yang dikirim ÷ 4 (termasuk
+  nama dan argumen tool), input dari `contextUsagePercentage` × context window model
+  dikurangi output, karena persentase itu sudah mencakup seluruh konteks.
 
-Implementasi di `src/server/providers/kiro/usage.ts`, dipakai bersama oleh jalur
-streaming (`stream.ts`) dan non-streaming (`adapter.ts`).
+Implementasi di `src/server/providers/kiro/usage.ts`.
 
 ## Debugging
 
@@ -235,48 +309,26 @@ Sebelas bug, tiga lapisan.
 
 ## Yang masih terbuka
 
-Ditemukan saat verifikasi dokumen ini, belum diperbaiki.
+- **`conversationId` masih acak per request.** Id yang stabil mungkin membuat cache prompt
+  Kiro terpakai (`conversationId()` di `helpers.ts` sudah tersedia), tapi dua chat dengan
+  pembuka yang sama akan berbagi id. Pastikan dulu dengan key asli bahwa Kiro tidak membawa
+  state antar chat.
+- **Gambar untuk `gpt-5.6-*` dan `auto`** menunggu satu request live yang berhasil.
+- **`claude-haiku-5.5` dan `kimi-k3`**: id-nya diambil dari klien Kiro lain, belum tercantum
+  di daftar id resmi.
 
-### `normalizeModelId` merusak sebagian ID model
+## Jalur non-streaming (`send()`)
 
-Regex `/-(\d)-(\d)/g → .$1.$2` (adapter.ts:47) salah:
-
-```
-claude-sonnet-5           → claude-sonnet-5          ✓ (tidak kena)
-claude-sonnet-4-5         → claude-sonnet.4.5        ✗ seharusnya claude-sonnet-4.5
-claude-opus-4-20250514    → claude-opus.4.20250514   ✗ ID bertanggal rusak
-```
-
-Dash pertama ikut jadi titik. OmniRoute membatasi grup minor ke 1-2 digit justru untuk
-menghindari kasus kedua. Belum terasa karena `claude-sonnet-5` tidak punya pola itu,
-tapi akan menggigit saat pakai model bertanggal atau versi dua segmen.
-
-### Jalur non-streaming (`send()`) — kini sejajar dengan streaming
-
-`send()` (adapter.ts) menyamai `sendStream()` untuk konten, tool call, dan usage:
-
-- **Konten diakumulasi** (`content += ...`), bukan ditimpa — respons non-streaming
-  tidak terpotong lagi.
-- `codeEvent` digabung ke jawaban; `toolUseEvent` bentuk **array** diproses
-  per-elemen; tool args bentuk **string-fragmen** diakumulasi (bukan hanya fragmen
-  terakhir); bentuk **object** memakai shape terakhir.
-- `reasoningContentEvent` **sengaja dibuang** dari respons — canonical
-  non-streaming tidak punya channel reasoning — tapi karakternya tetap dihitung
-  dalam estimasi output token.
-- Memproses `metricsEvent`/`usageEvent` (token asli), `meteringEvent` (credits,
-  log `KIRO_DEBUG`), `contextUsageEvent` (persentase untuk fallback).
-- `finishReason` diturunkan dari ada/tidaknya tool call, konsisten dengan
-  streaming.
-- Fallback estimasi usage identik dengan jalur streaming.
+Kiro selalu menjawab dengan EventStream, jadi `send()` mengumpulkan hasil `sendStream()`.
+Terminasi, error, usage, dan alasan selesai otomatis sama di kedua jalur. Argumen tool tetap
+berupa string JSON, atau `{}` bila kosong.
 
 ## Test
 
-28 test, 2 file:
-
 | File | Cakupan |
 |---|---|
-| `__tests__/adapter.payload.test.ts` | bentuk payload: tools, tool result, sanitasi skema, aturan struktural |
-| `__tests__/adapter.stream.test.ts` | parsing frame, terminasi, tool call, reasoning, exception |
+| `__tests__/adapter.payload.test.ts` | bentuk payload: tools, tool result, sanitasi skema, aturan struktural, effort, endpoint, identitas |
+| `__tests__/adapter.stream.test.ts` | parsing frame, terminasi, tool call, reasoning, usage, error |
 
 Keduanya memakai encoder frame AWS EventStream sendiri (`buildFrameWithHeaders`) untuk
 mensimulasi respons Kiro tanpa jaringan, plus `mockFetchNoClose` untuk mereproduksi

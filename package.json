@@ -5,11 +5,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/forrealss/kcgrouter.git"
+    "url": "git+https://github.com/kcgteam/kcg-router.git"
   },
-  "homepage": "https://github.com/forrealss/kcgrouter#readme",
+  "homepage": "https://github.com/kcgteam/kcg-router#readme",
   "bugs": {
-    "url": "https://github.com/forrealss/kcgrouter/issues"
+    "url": "https://github.com/kcgteam/kcg-router/issues"
   },
   "keywords": [
     "ai",

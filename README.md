@@ -17,7 +17,8 @@ The global install also registers kcgrouter to start at login. Set
 `kcgrouter --remove-startup` afterwards.
 
 Open the dashboard at `http://localhost:3000` (override with
-`kcgrouter --port <port>`). The default password is `admin`.
+`kcgrouter --port <port>`). The default password is `admin`;
+you have to change it the first time you sign in.
 
 ### Running it
 
